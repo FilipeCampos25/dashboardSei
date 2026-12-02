@@ -118,6 +118,17 @@ class InternalBlockProfileResolutionTests(unittest.TestCase):
 
         self.assertIsNone(profile)
 
+    def test_case_accents_and_whitespace_preserve_explicit_profiles(self) -> None:
+        scraper = self._make_scraper()
+        for description, expected in [
+            ("  parcerias\t vigentes  ", "parcerias_vigentes"),
+            ("parcerias descontinuadas / não realizadas", "parcerias_descontinuadas"),
+            ("TERMO DE EXECUÇÃO DESCENTRALIZADA e Outras Parcerias Vigentes", "ted"),
+        ]:
+            with self.subTest(description=description):
+                self.assertEqual(scraper._resolve_internal_block_profile(description).key, expected)
+        self.assertIsNone(scraper._resolve_internal_block_profile("OUTRAS PARCERIAS"))
+
     def test_preview_is_allowed_only_for_parcerias_vigentes_profile(self) -> None:
         scraper = self._make_scraper()
 
@@ -133,6 +144,8 @@ class InternalBlockSelectionTests(unittest.TestCase):
     def _make_scraper(self, mode: str, filters: str) -> scraping.SEIScraper:
         scraper = scraping.SEIScraper.__new__(scraping.SEIScraper)
         scraper.logger = Mock()
+        scraper.document_types = [make_document_type(key, key) for key in ("pt", "act", "memorando", "ted")]
+        scraper.document_types_by_key = {spec.key: spec for spec in scraper.document_types}
         scraper.descricao_match_mode = mode
         scraper.descricoes_busca = scraper._parse_descricoes_busca(filters)
         scraper.driver = Mock(current_url="https://sei.example.local/lista")
@@ -167,6 +180,33 @@ class InternalBlockSelectionTests(unittest.TestCase):
         selected = scraper._select_guided_internos_by_descricao()
 
         self.assertEqual([item.numero_interno for item, _, _ in selected], ["274752"])
+
+    def test_three_universes_selected_once_with_distinct_document_families(self) -> None:
+        scraper = self._make_scraper(
+            "contains", "PARCERIAS VIGENTES|PARCERIAS DESCONTINUADAS / NAO REALIZADAS|TERMO DE EXECUCAO DESCENTRALIZADA",
+        )
+        scraper._collect_interno_rows_with_pagination.return_value.append(
+            scraping.InternoRow("I-3", "Parcerias Descontinuadas / Não Realizadas",
+                               "PARCERIAS DESCONTINUADAS / NAO REALIZADAS", None, 1, 3)
+        )
+        selected = scraper._select_guided_internos_by_descricao()
+        self.assertEqual(len(selected), 3)
+        report = scraper.collection_coverage.report()
+        self.assertEqual(report["blocks_available"], 3)
+        self.assertEqual(report["blocks_selected"], 3)
+        by_profile = {b["profile"]: b for b in report["blocks"]}
+        self.assertEqual(by_profile["parcerias_vigentes"]["families"], ["pt", "act", "memorando"])
+        self.assertEqual(by_profile["ted"]["families"], ["ted"])
+        self.assertEqual(by_profile["parcerias_descontinuadas"]["families"], [])
+
+    def test_unmatched_filter_and_unselected_profiles_remain_visible(self) -> None:
+        scraper = self._make_scraper("equals", "ABSENT")
+        self.assertEqual(scraper._select_guided_internos_by_descricao(), [])
+        report = scraper.collection_coverage.report()
+        self.assertEqual(report["blocks_available"], 2)
+        self.assertIn("filter_not_matched:ABSENT", report["warnings"])
+        self.assertIn("profile_not_selected:parcerias_vigentes", report["warnings"])
+        self.assertEqual(report["families"]["pt"]["state"], "not_searched")
 
     def test_contains_selects_both_but_keeps_distinct_profiles(self) -> None:
         scraper = self._make_scraper("contains", "PARCERIAS VIGENTES")
@@ -217,6 +257,7 @@ class InternalBlockProfileDocumentTypesTests(unittest.TestCase):
             "memorando": make_document_type("memorando", "Memorando"),
             "ted": make_document_type("ted", "TED - Termo de Execucao Descentralizada"),
         }
+        scraper.document_types = list(scraper.document_types_by_key.values())
         scraper._get_document_type = scraping.SEIScraper._get_document_type.__get__(scraper, scraping.SEIScraper)
         return scraper
 
@@ -235,6 +276,20 @@ class InternalBlockProfileDocumentTypesTests(unittest.TestCase):
         document_types = scraper._get_document_types_for_profile(profile)
 
         self.assertEqual([spec.key for spec in document_types], ["ted"])
+
+    def test_ted_api_registration_does_not_enable_disabled_global_family(self) -> None:
+        scraper = self._make_scraper()
+        scraper.document_types = [scraper.document_types_by_key["pt"]]
+        profile = next(item for item in scraping.INTERNAL_BLOCK_PROFILES if item.key == "ted")
+
+        self.assertEqual(scraper._get_document_types_for_profile(profile), [])
+
+    def test_global_families_are_intersected_with_profile(self) -> None:
+        scraper = self._make_scraper()
+        scraper.document_types = [scraper.document_types_by_key["act"]]
+        profile = next(item for item in scraping.INTERNAL_BLOCK_PROFILES if item.key == "parcerias_vigentes")
+
+        self.assertEqual([spec.key for spec in scraper._get_document_types_for_profile(profile)], ["act"])
 
     def test_parcerias_descontinuadas_profile_is_preview_only(self) -> None:
         scraper = self._make_scraper()
@@ -296,6 +351,7 @@ class InternalBlockProfileMainLoopTests(unittest.TestCase):
             scraper,
             scraping.SEIScraper,
         )
+        scraper.document_types = list(scraper.document_types_by_key.values())
         scraper._get_document_type = scraping.SEIScraper._get_document_type.__get__(scraper, scraping.SEIScraper)
         scraper._get_document_types_for_profile = scraping.SEIScraper._get_document_types_for_profile.__get__(
             scraper,
@@ -434,6 +490,33 @@ class InternalBlockProfileMainLoopTests(unittest.TestCase):
 
         scraper._click_selected_interno.assert_not_called()
         scraper._run_document_search_for_process.assert_not_called()
+
+    def test_main_loop_audits_all_three_profiles_and_does_not_open_preview_processes(self) -> None:
+        scraper = self._make_scraper()
+        scraper.descricao_match_mode = "contains"
+        scraper.descricoes_busca = scraper._parse_descricoes_busca(
+            "PARCERIAS VIGENTES|PARCERIAS DESCONTINUADAS / NAO REALIZADAS|TERMO DE EXECUCAO DESCENTRALIZADA"
+        )
+        descriptions = ["PARCERIAS VIGENTES", "PARCERIAS DESCONTINUADAS / NÃO REALIZADAS",
+                        "Termo de Execução Descentralizada e Outras Parcerias Vigentes"]
+        scraper._collect_interno_rows_with_pagination = Mock(return_value=[
+            scraping.InternoRow(str(index), description, scraper._normalize_text(description), None, 1, index)
+            for index, description in enumerate(descriptions, 1)
+        ])
+        scraper._run_document_search_for_process.return_value = True
+
+        self._run_flow(scraper)
+
+        self.assertEqual(scraper._open_processo.call_count, 2)
+        self.assertEqual([call.args[1].key for call in scraper._run_document_search_for_process.call_args_list],
+                         ["pt", "act", "memorando", "ted"])
+        report = scraper.collection_coverage.report()
+        self.assertEqual(report["blocks_selected"], 3)
+        self.assertEqual(report["profiles"]["parcerias_vigentes"]["processes_visited"], 1)
+        self.assertEqual(report["profiles"]["ted"]["processes_visited"], 1)
+        self.assertEqual(report["profiles"]["parcerias_descontinuadas"]["processes_visited"], 0)
+        # Merely invoking preview is not evidence that it succeeded.
+        self.assertIn("preview_not_confirmed:2", report["warnings"])
 
 
 class FakeElement:

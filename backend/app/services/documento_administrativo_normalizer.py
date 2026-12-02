@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+
+from app.services.artifact_references import resolve_artifact
 from app.config import get_settings
 from app.documents.common import identity_from_source_url
 from app.output import csv_writer
@@ -724,7 +726,7 @@ def build_administrativo_v2_record(
     adapted["requested_type"] = record.get("requested_type")
     adapted["resolved_document_type"] = record.get("resolved_document_type")
     adapted["legacy_publication_status"] = record.get("publication_status")
-    adapted["legacy_json_name"] = Path(str(record.get("json_path", ""))).name or None
+    adapted["legacy_json_name"] = str(source_path or record.get("json_path") or "") or None
     previous_semantic = SemanticState.from_dict(adapted["semantic_state"])
     has_verifiable_content = bool(text.strip()) or bool(snapshot.get("tables", []) or [])
     resolved_function = (
@@ -764,7 +766,7 @@ def export_normalized_csv(output_dir: Path, records: List[Dict[str, Any]], logge
     for record in records:
         if record.get("publication_status") != PUBLICATION_STATUS_GOLD or not record.get("json_path"):
             continue
-        json_path = Path(str(record.get("json_path", "")))
+        json_path = resolve_artifact(str(record.get("json_path", "")), output_dir)
         payload = _read_json(json_path)
         if not payload:
             continue
@@ -781,7 +783,7 @@ def export_normalized_csv(output_dir: Path, records: List[Dict[str, Any]], logge
             "schema_version": V2_SCHEMA_VERSION,
             "legacy_artifact": admin_path.name,
             "records": [
-                build_administrativo_v2_record(row, payload, source_path=json_path.name)
+                build_administrativo_v2_record(row, payload, source_path=json_path.relative_to(output_dir.resolve()).as_posix())
                 for row, payload, json_path in v2_inputs
             ],
         }

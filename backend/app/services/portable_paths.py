@@ -18,7 +18,7 @@ def _portable_relative(value: str) -> PurePosixPath:
     if not value or "\\" in value:
         raise PortablePathError("relative_path must use non-empty POSIX syntax")
     relative = PurePosixPath(value)
-    if relative.is_absolute() or relative.anchor or ":" in relative.parts[0]:
+    if not relative.parts or relative.is_absolute() or relative.anchor or ":" in relative.parts[0]:
         raise PortablePathError("relative_path must not be absolute")
     if any(part in ("", ".", "..") for part in relative.parts):
         raise PortablePathError("relative_path must not contain traversal segments")

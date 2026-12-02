@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from app.services.artifact_references import legacy_roots, prepare_artifact_tree
+
 
 class RunPublication:
     """Keep generated artifacts private until the whole round succeeds."""
@@ -36,16 +38,28 @@ class RunPublication:
         else:
             self.staging_dir.mkdir(parents=True)
         self._active = True
+        try:
+            prepare_artifact_tree(
+                self.staging_dir,
+                previous_roots=(self.published_dir, *legacy_roots(self.published_dir)),
+            )
+        except BaseException as error:
+            self.abort(error)
+            raise
         self._write_attempt("in_progress")
         return self.staging_dir
 
-    def publish(self) -> None:
+    def publish(self, *, coverage_status: str | None = None) -> None:
         if not self._active:
             raise RuntimeError("No active run publication")
 
+        prepare_artifact_tree(
+            self.staging_dir,
+            previous_roots=(self.published_dir, *legacy_roots(self.published_dir)),
+        )
         self._write_json(
             self.staging_dir / "run_manifest_latest.json",
-            self._state_payload("complete", published=True),
+            self._state_payload("complete", published=True, coverage_status=coverage_status),
         )
         moved_previous = False
         try:
@@ -66,7 +80,7 @@ class RunPublication:
                 except OSError:
                     # A private backup cannot be mistaken for published output.
                     pass
-            self._write_attempt("complete", published=True)
+            self._write_attempt("complete", published=True, coverage_status=coverage_status)
 
     def abort(self, error: BaseException) -> None:
         if not self._active:
@@ -89,6 +103,7 @@ class RunPublication:
         *,
         published: bool = False,
         error: dict[str, str] | None = None,
+        coverage_status: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema_version": "1.0",
@@ -100,6 +115,8 @@ class RunPublication:
         }
         if error is not None:
             payload["error"] = error
+        if coverage_status is not None:
+            payload["coverage_status"] = coverage_status
         return payload
 
     def _write_attempt(self, status: str, **details: Any) -> None:

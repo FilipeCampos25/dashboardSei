@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 
 import pandas as pd
 
+from app.services.artifact_references import artifact_reference, optional_artifact
 from app.output import csv_writer
 from app.services.act_normalizer import (
     PUBLICATION_STATUS_GOLD as ACT_PUBLICATION_STATUS_GOLD,
@@ -207,16 +208,7 @@ def _read_json_payload(path: Path, logger: Any = None) -> Dict[str, Any]:
 
 
 def _resolve_json_path(raw_path: str, output_dir: Path) -> Path | None:
-    cleaned = _clean_spaces(raw_path)
-    if not cleaned:
-        return None
-    candidate = Path(cleaned)
-    if candidate.exists():
-        return candidate
-    fallback = output_dir / candidate.name
-    if fallback.exists():
-        return fallback
-    return None
+    return optional_artifact(raw_path, output_dir)
 
 
 def _ted_payload(row: Dict[str, str], output_dir: Path, logger: Any = None) -> Dict[str, Any]:
@@ -258,7 +250,7 @@ def _document_gold_index(path: Path, logger: Any = None) -> Dict[tuple[str, str]
         raw_legacy_json_name = _clean_spaces(str(record.get("legacy_json_name", "") or ""))
         if not process_id or not raw_legacy_json_name:
             continue
-        legacy_json_name = Path(raw_legacy_json_name).name
+        legacy_json_name = artifact_reference(raw_legacy_json_name, path.parent.parent).relative_path
         key = (process_id, legacy_json_name.casefold())
         if key in decisions:
             duplicates.add(key)
@@ -269,12 +261,12 @@ def _document_gold_index(path: Path, logger: Any = None) -> Dict[tuple[str, str]
     return decisions
 
 
-def _has_document_gold(row: Dict[str, str], decisions: Dict[tuple[str, str], bool]) -> bool:
+def _has_document_gold(row: Dict[str, str], decisions: Dict[tuple[str, str], bool], output_dir: Path) -> bool:
     process_id = _normalize_processo(row.get("processo", ""))
     raw_json_path = _clean_spaces(row.get("json_path", ""))
     if not process_id or not raw_json_path:
         return False
-    legacy_json_name = Path(raw_json_path).name
+    legacy_json_name = artifact_reference(raw_json_path, output_dir).relative_path
     return decisions.get((process_id, legacy_json_name.casefold()), False)
 
 
@@ -814,8 +806,8 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
                 "quality_status": _overall_quality_status(
                     pt_quality=pt_quality,
                     act_quality=act_quality,
-                    memorando_document_gold=_has_document_gold(memorando_row, memorando_document_gold),
-                    ted_document_gold=_has_document_gold(ted_row, ted_document_gold),
+                    memorando_document_gold=_has_document_gold(memorando_row, memorando_document_gold, output_dir),
+                    ted_document_gold=_has_document_gold(ted_row, ted_document_gold, output_dir),
                     has_process_mismatch=has_process_mismatch,
                     has_field_conflict=has_field_conflict,
                 ),

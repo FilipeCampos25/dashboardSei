@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
 
+from app.services.artifact_references import optional_artifact
 from app.config import get_settings
 from app.output import csv_writer
 from app.services.act_normalizer import PUBLICATION_STATUS_GOLD, PUBLICATION_STATUS_SILVER
@@ -916,16 +917,7 @@ def _payload_from_path(path: Path) -> Dict[str, Any]:
 
 
 def _resolve_path(raw_path: Any, output_dir: Path) -> Path | None:
-    cleaned = _clean_spaces(raw_path)
-    if not cleaned:
-        return None
-    path = Path(cleaned)
-    if path.exists():
-        return path
-    fallback = output_dir / path.name
-    if fallback.exists():
-        return fallback
-    return None
+    return optional_artifact(raw_path, output_dir)
 
 
 def build_normalized_record(payload: Dict[str, Any], json_path: Path | str) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -1176,7 +1168,7 @@ def build_ted_v2_record(
     adapted["fields"] = [field.to_dict() for field in field_results]
     adapted["ted_field_diagnostics"] = [dict(item) for item in diagnostics]
     adapted["legacy_publication_status"] = record.get("publication_status")
-    adapted["legacy_json_name"] = Path(str(record.get("json_path", ""))).name or None
+    adapted["legacy_json_name"] = str(source_path or record.get("json_path") or "") or None
     previous_semantic = SemanticState.from_dict(adapted["semantic_state"])
     adapted["semantic_state"] = SemanticState(
         classification=ClassificationState(ted_classification.classification),
@@ -1380,7 +1372,7 @@ def export_normalized_csv(
     v2_path = None
     if settings.v2_dual_write:
         v2_records = [
-            build_ted_v2_record(row, payload, field_diagnostics, source_path=json_path.name)
+            build_ted_v2_record(row, payload, field_diagnostics, source_path=json_path.relative_to(output_dir.resolve()).as_posix())
             for row, payload, field_diagnostics, json_path in v2_inputs
         ]
         v2_records = apply_ted_canonical_selection(

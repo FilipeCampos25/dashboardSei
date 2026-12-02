@@ -72,6 +72,15 @@ class RunPublicationTests(unittest.TestCase):
         self.assertFalse(attempt["published"])
         self.assertEqual(attempt["error"], {"type": "ValueError", "message": str(error)})
 
+    def test_published_partial_coverage_is_explicit_in_both_manifests(self) -> None:
+        publication = RunPublication(self.published)
+        publication.begin()
+        publication.publish(coverage_status="partial")
+        for path in (self.published / "run_manifest_latest.json", publication.attempt_path):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(payload["published"])
+            self.assertEqual(payload["coverage_status"], "partial")
+
     def test_failed_first_run_creates_no_published_round(self) -> None:
         publication = RunPublication(self.published)
         staging = publication.begin()

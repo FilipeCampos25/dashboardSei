@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterable, List, Sequence
 
 import pandas as pd
 
+from app.services.artifact_references import artifact_reference
 from app.output import csv_writer
 from app.documents.common import acquisition_recovery_payload
 
@@ -244,7 +245,7 @@ def _attach_ted_v2_rows(output_path: Path, rows: List[Dict[str, str]], logger: A
     available = [record for record in records if isinstance(record, dict)]
     for row in rows:
         process_id = row.get("process_id", "") or row.get("processo", "")
-        json_name = Path(row.get("json_path", "")).name
+        json_name = artifact_reference(row["json_path"], output_path).relative_path if row.get("json_path") else ""
         matches = [
             record for record in available
             if (
@@ -258,7 +259,7 @@ def _attach_ted_v2_rows(output_path: Path, rows: List[Dict[str, str]], logger: A
                 or (
                     not record.get("legacy_json_name")
                     and record.get("json_path")
-                    and Path(str(record.get("json_path", ""))).name == json_name
+                    and artifact_reference(str(record["json_path"]), output_path).relative_path == json_name
                 )
             )
         ]
@@ -278,7 +279,7 @@ def _attach_administrative_v2_rows(output_path: Path, rows: List[Dict[str, str]]
     available = [record for record in records if isinstance(record, dict)]
     for row in rows:
         process_id = row.get("process_id", "") or row.get("processo", "")
-        json_name = Path(row.get("json_path", "")).name
+        json_name = artifact_reference(row["json_path"], output_path).relative_path if row.get("json_path") else ""
         matches = [
             record for record in available
             if (

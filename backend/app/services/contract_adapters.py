@@ -12,7 +12,8 @@ from app.output import csv_writer
 from app.services.field_states import FieldResult, FieldState
 from app.services.gold_contracts import FieldEvidence, SourceKind
 from app.services.normalization_contract import DocumentIdentity
-from app.services.portable_paths import PortableArtifactRef, PortablePathError
+from app.services.portable_paths import PortablePathError
+from app.services.artifact_references import artifact_reference
 from app.services.provenance_enforcement import ProvenanceEnforcementMode, enforce_provenance
 from app.services.pipeline_states import (
     AccessState,
@@ -129,7 +130,7 @@ def adapt_legacy_record(
             if raw_path is None:
                 continue
             try:
-                artifact_ref = PortableArtifactRef.from_path(raw_path, root=artifact_root).to_dict()
+                artifact_ref = artifact_reference(raw_path, artifact_root).to_dict()
             except PortablePathError:
                 diagnostics.append(f"{field_name}_not_portable")
             break

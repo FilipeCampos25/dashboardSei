@@ -6,6 +6,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
+from app.services.artifact_references import optional_artifact
+
 import pandas as pd
 
 from . import dashboard_metrics
@@ -265,19 +267,7 @@ def _add_deadline_columns(df: pd.DataFrame, end_column: str) -> pd.DataFrame:
 
 
 def _resolve_json_path(raw_path: Any, backend_output_dir: Path, root_dir: Path) -> Path | None:
-    cleaned = _clean_spaces(raw_path)
-    if not cleaned:
-        return None
-    candidate = Path(cleaned)
-    if candidate.exists():
-        return candidate
-    fallback_by_name = backend_output_dir / candidate.name
-    if fallback_by_name.exists():
-        return fallback_by_name
-    fallback_relative = root_dir / candidate
-    if fallback_relative.exists():
-        return fallback_relative
-    return None
+    return optional_artifact(raw_path, backend_output_dir)
 
 
 def _excerpt(value: Any, limit: int = 360) -> str:

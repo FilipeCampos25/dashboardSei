@@ -8,6 +8,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+
+from app.services.artifact_references import optional_artifact
 from app.output import csv_writer
 from app.services.act_normalizer import (
     DOC_CLASS_ACT_FINAL,
@@ -312,9 +314,9 @@ def _load_candidates(output_dir: Path) -> List[Dict[str, Any]]:
     audit_rows = _read_csv(output_dir / "act_classificacao_latest.csv")
     candidates: List[Dict[str, Any]] = []
     for row in audit_rows:
-        path = Path(str(row.get("candidate_json_path", "") or row.get("json_path", "")))
-        if not path.exists() and row.get("candidate_json_path"):
-            path = output_dir / "candidates" / Path(row["candidate_json_path"]).name
+        path = optional_artifact(row.get("candidate_json_path", "") or row.get("json_path", ""), output_dir)
+        if path is None:
+            continue
         payload = _read_json(path)
         if not payload:
             continue

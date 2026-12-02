@@ -65,6 +65,19 @@ DESCRICOES_MATCH_MODE=contains
 DOCUMENT_TYPES=pt,act,memorando,ted
 ```
 
+`DOCUMENT_TYPES` restringe as famílias de cada perfil; não seleciona blocos.
+O filtro genérico `X` não representa todos os universos. Use as descrições acima
+e confira no inventário da rodada se correspondem aos nomes atuais do SEI.
+Variações de acentos, caixa e espaços são normalizadas. Descrições desconhecidas
+continuam sem perfil; não recebem todas as famílias automaticamente.
+
+Cada rodada registra todos os blocos encontrados, a seleção e os motivos de
+exclusão. `collection_coverage_latest.json` informa os perfis percorridos,
+processos visitados, prévias, buscas por família e pendências. O manifesto
+separa `status=complete` (publicação concluída) de `coverage_status=partial`
+(cobertura com pendências). Uma publicação bem-sucedida não comprova cobertura
+completa. Veja [o diagnóstico de cobertura](docs/COBERTURA_COLETA_20261127.md).
+
 ## Como rodar
 
 ### Coleta pelo backend

@@ -40,6 +40,7 @@ from app.documents.types import DocumentTypeSpec
 from app.integrations.transferegov_client import consultar_ted, normalize_processo_sei
 from app.output import csv_writer
 from app.output.run_publication import RunPublication
+from app.rpa.collection_coverage import CollectionCoverage
 from app.rpa.performance_profiler import (
     PerformanceProfiler,
     count_target_event,
@@ -406,6 +407,12 @@ class SEIScraper:
         total_span_name = "run_full_flow"
         execution_started_at = time.time()
         self.performance_profiler.start_span(total_span_name)
+        self.collection_coverage = CollectionCoverage(
+            [spec.key for spec in self.document_types],
+            [profile.key for profile in INTERNAL_BLOCK_PROFILES if profile.enabled],
+        )
+        if max_internos is not None or max_processos_por_interno is not None or not stop_at_filter:
+            self.collection_coverage.warnings.append("execution_limited")
 
         try:
             if not self.base_url:
@@ -446,6 +453,8 @@ class SEIScraper:
                 self.logger.info("Limitando processos por interno para %d", max_processos_por_interno)
 
             for selecionado, selected_target, list_url in selecionados:
+                self.collection_coverage.begin_block(selecionado.numero_interno)
+                coverage_block = self.collection_coverage.current_block
                 profile = self._resolve_internal_block_profile(selecionado.descricao)
                 if profile is None:
                     self.logger.warning(
@@ -479,6 +488,8 @@ class SEIScraper:
                 )
 
                 if not self._click_selected_interno(selecionado, selected_target, list_url):
+                    if coverage_block is not None:
+                        coverage_block["state"] = "open_failed"
                     continue
 
                 if profile.collect_preview and supported_preview_strategy:
@@ -506,6 +517,8 @@ class SEIScraper:
                         profile.key,
                     )
                 if not document_types_for_interno:
+                    if coverage_block is not None:
+                        coverage_block["state"] = "processed"
                     self.logger.info(
                         "Interno %s (%s): profile=%s preview-only concluido; busca documental sera pulada.",
                         selecionado.numero_interno,
@@ -514,6 +527,8 @@ class SEIScraper:
                     )
                     continue
                 processos = self._list_processos()
+                if coverage_block is not None:
+                    coverage_block["processes_listed"] = len(processos)
                 if max_processos_por_interno is not None:
                     processos = processos[:max_processos_por_interno]
 
@@ -525,12 +540,21 @@ class SEIScraper:
                         self._switch_to_main_window_context()
                         self.logger.info("Abrindo processo %s", proc)
                         self._open_processo(proc)
+                        if coverage_block is not None:
+                            coverage_block["processes_visited"] += 1
                         self.logger.info("Processo %s: aguardando pagina pronta", proc)
                         self._wait_page_ready_in_processo()
                         self.logger.info("Processo %s: clicando Abrir todas as Pastas", proc)
                         self._click_abrir_todas_as_pastas()
                         for document_type in document_types_for_interno:
-                            self._run_document_search_for_process(proc, document_type)
+                            self.collection_coverage.begin_search(document_type.key)
+                            collected = self._run_document_search_for_process(proc, document_type)
+                            self.collection_coverage.finish_search(collected)
+                            self.logger.info(
+                                "Cobertura busca: profile=%s familia=%s estado=%s",
+                                profile.key, document_type.key,
+                                self.collection_coverage.searches[-1]["state"],
+                            )
 
                         if stop_at_filter:
                             self.logger.info("Processo %s: fechando aba e voltando", proc)
@@ -548,6 +572,8 @@ class SEIScraper:
                             return result
                     finally:
                         self.performance_profiler.end_span(process_span_name)
+                if coverage_block is not None:
+                    coverage_block["state"] = "processed"
 
             self._finalize_document_runs()
             self._log_candidate_screening_summary()
@@ -557,6 +583,7 @@ class SEIScraper:
             print(result)
             return result
         finally:
+            self._log_collection_coverage()
             publication = getattr(self, "_run_publication", None)
             if publication is not None and publication.active:
                 active_error = sys.exc_info()[1]
@@ -1729,10 +1756,15 @@ class SEIScraper:
     def _get_document_types_for_profile(self, profile: InternalBlockProfile) -> List[DocumentTypeSpec]:
         resolved: List[DocumentTypeSpec] = []
         seen: Set[str] = set()
+        enabled = {spec.key for spec in self.document_types}
         for key in profile.document_type_keys:
             if key in seen:
                 continue
             seen.add(key)
+
+            if key not in enabled:
+                self.logger.info("Familia documental desabilitada: profile=%s familia=%s; nao pesquisada.", profile.key, key)
+                continue
 
             spec = self._get_document_type(key)
             if spec is None:
@@ -2297,6 +2329,7 @@ class SEIScraper:
                 iframe = self.driver.find_element(By.XPATH, "//iframe[@id='ifrArvore' or @name='ifrArvore']")
                 self.driver.switch_to.frame(iframe)
             except WebDriverException as exc:
+                self._observe_tree_search(scan_error=True)
                 self.logger.info(
                     "Fallback arvore %s: nao foi possivel entrar no ifrArvore (%s).",
                     document_type.log_label,
@@ -2305,15 +2338,19 @@ class SEIScraper:
                 return []
 
             candidates_by_identity: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+            scanned = False
             for xpath in xpaths:
                 try:
                     elems = self.driver.find_elements(By.XPATH, xpath)
+                    scanned = True
                 except WebDriverException:
+                    self._observe_tree_search(scan_error=True)
                     continue
                 for elem in elems:
                     try:
                         raw_text = (elem.text or "").strip()
                     except WebDriverException:
+                        self._observe_tree_search(scan_error=True)
                         continue
                     normalized = self._normalize_text(raw_text)
                     score, matched_terms = self._score_tree_candidate(document_type, raw_text)
@@ -2351,6 +2388,7 @@ class SEIScraper:
                 candidates_by_identity.values(),
                 key=lambda item: (-int(item.get("score", 0)), str(item.get("text", ""))),
             )
+            self._observe_tree_search(tree_scanned=scanned, candidates_found=len(candidates))
             if not candidates:
                 self.logger.info(
                     "Fallback arvore %s: nenhum documento correspondente encontrado na arvore.",
@@ -3499,6 +3537,7 @@ class SEIScraper:
             )
         except TimeoutException:
             self.logger.info("Pagina %d: nenhuma linha de tabela encontrada.", page)
+            self._warn_collection_coverage("internal_block_inventory_timeout")
             return []
 
         internos: List[InternoRow] = []
@@ -3611,6 +3650,9 @@ class SEIScraper:
 
             if page >= max_pages:
                 self.logger.warning("Paginacao: limite de seguranca atingido (%d paginas).", max_pages)
+                coverage = getattr(self, "collection_coverage", None)
+                if coverage is not None:
+                    coverage.warnings.append("internal_block_pagination_limit")
                 break
             if not self._click_next_page_if_available(page=page):
                 break
@@ -3647,7 +3689,6 @@ class SEIScraper:
 
         if total_matches == 0:
             self.logger.warning("Nenhuma descricao da lista teve match na tabela.")
-            return []
 
         selected_items: List[Tuple[InternoRow, str, str]] = []
         seen: Set[Tuple[str, str]] = set()
@@ -3659,8 +3700,9 @@ class SEIScraper:
                 seen.add(signature)
                 selected_items.append((item, target, list_url))
 
+        self._audit_internal_block_selection(internos, selected_items, matches_by_target)
         if not selected_items:
-            self.logger.warning("Houve match contabilizado, mas nenhum item selecionavel.")
+            self.logger.warning("Nenhum bloco interno selecionavel pelas descricoes configuradas.")
             return []
 
         self.logger.info("Blocos internos unicos selecionados: %d", len(selected_items))
@@ -3675,6 +3717,64 @@ class SEIScraper:
             )
 
         return selected_items
+
+    def _audit_internal_block_selection(
+        self,
+        internos: List[InternoRow],
+        selected_items: List[Tuple[InternoRow, str, str]],
+        matches_by_target: Dict[str, List[InternoRow]],
+    ) -> None:
+        coverage = getattr(self, "collection_coverage", None)
+        if coverage is None:
+            coverage = CollectionCoverage(
+                [spec.key for spec in self.document_types],
+                [profile.key for profile in INTERNAL_BLOCK_PROFILES if profile.enabled],
+            )
+            self.collection_coverage = coverage
+        coverage.inventory_complete = True
+        selected = {(item.numero_interno, item.descricao_normalizada) for item, _, _ in selected_items}
+        for target, matches in matches_by_target.items():
+            if not matches:
+                coverage.warnings.append(f"filter_not_matched:{target}")
+        for item in internos:
+            profile = self._resolve_internal_block_profile(item.descricao)
+            families = [spec.key for spec in self._get_document_types_for_profile(profile)] if profile else []
+            block = coverage.add_block(
+                item, profile, (item.numero_interno, item.descricao_normalizada) in selected, families,
+            )
+            self.logger.info(
+                "Cobertura bloco: numero=%s descricao='%s' selecionado=%s profile=%s familias=%s motivo=%s",
+                item.numero_interno, item.descricao, block["selected"], block["profile"],
+                families or "(nenhuma; preview-only quando previsto)", block["state"],
+            )
+        self.logger.info(
+            "Cobertura selecao: disponiveis=%d selecionados=%d familias_globais=%s",
+            len(internos), len(selected_items), coverage.enabled_families,
+        )
+        selected_profiles = {b["profile"] for b in coverage.blocks if b["selected"]}
+        for key in coverage.expected_profiles:
+            if key not in selected_profiles:
+                self.logger.warning("Coleta parcial: perfil nao selecionado=%s; documentos nao pesquisados.", key)
+
+    def _log_collection_coverage(self) -> None:
+        coverage = getattr(self, "collection_coverage", None)
+        if coverage is None:
+            return
+        report = coverage.report()
+        self.logger.info("Cobertura por perfil: %s", report["profiles"])
+        self.logger.info("Cobertura por familia: %s", report["families"])
+        if report["warnings"]:
+            self.logger.warning("COLETA PARCIAL: %s", "; ".join(report["warnings"]))
+
+    def _observe_tree_search(self, **observations) -> None:
+        coverage = getattr(self, "collection_coverage", None)
+        if coverage is not None and coverage.current_search is not None:
+            coverage.current_search.update(observations)
+
+    def _warn_collection_coverage(self, reason: str) -> None:
+        coverage = getattr(self, "collection_coverage", None)
+        if coverage is not None:
+            coverage.warnings.append(reason)
 
     def _click_selected_interno(
         self,
@@ -4067,6 +4167,7 @@ class SEIScraper:
                 restore_context=False,
             )
         except TimeoutException:
+            self._warn_collection_coverage("parcerias_vigentes_preview_timeout")
             self.logger.warning(
                 "Coleta preview pulada: tabela tblProtocolosBlocos nao encontrada para descricao '%s'.",
                 interno_descricao,
@@ -4096,6 +4197,7 @@ class SEIScraper:
                 restore_context=False,
             )
         except TimeoutException:
+            self._warn_collection_coverage("parcerias_descontinuadas_preview_timeout")
             self.logger.warning(
                 "Coleta PARCERIAS DESCONTINUADAS pulada: tabela tblProtocolosBlocos nao encontrada para descricao '%s'.",
                 interno_descricao,
@@ -4130,6 +4232,7 @@ class SEIScraper:
                 len(page_records),
             )
             if page_signature in seen_pages and page_records:
+                self._warn_collection_coverage("parcerias_vigentes_preview_repeated_page")
                 self.logger.warning(
                     "Coleta PARCERIAS VIGENTES: pagina repetida detectada na pagina %d; encerrando paginacao.",
                     page,
@@ -4149,6 +4252,7 @@ class SEIScraper:
             page += 1
 
         if page > max_pages:
+            self._warn_collection_coverage("parcerias_vigentes_preview_pagination_limit")
             self.logger.warning(
                 "Coleta PARCERIAS VIGENTES: limite de seguranca de paginacao atingido (%d paginas).",
                 max_pages,
@@ -4170,6 +4274,7 @@ class SEIScraper:
                 len(page_records),
             )
             if page_signature in seen_pages and page_records:
+                self._warn_collection_coverage("parcerias_descontinuadas_preview_repeated_page")
                 self.logger.warning(
                     "Coleta PARCERIAS DESCONTINUADAS: pagina repetida detectada na pagina %d; encerrando paginacao.",
                     page,
@@ -4189,6 +4294,7 @@ class SEIScraper:
             page += 1
 
         if page > max_pages:
+            self._warn_collection_coverage("parcerias_descontinuadas_preview_pagination_limit")
             self.logger.warning(
                 "Coleta PARCERIAS DESCONTINUADAS: limite de seguranca de paginacao atingido (%d paginas).",
                 max_pages,
@@ -4234,8 +4340,18 @@ class SEIScraper:
                     logger=self.logger,
                     settings=self.settings,
                 )
+            coverage = getattr(self, "collection_coverage", None)
+            if coverage is not None:
+                report = coverage.report(output_dir)
+                (output_dir / "collection_coverage_latest.json").write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                )
+                self.logger.info("Cobertura dos artefatos preparados para publicacao: %s", report["families"])
             if publication is not None and publication.active:
-                publication.publish()
+                if coverage is not None:
+                    publication.publish(coverage_status=report["status"])
+                else:
+                    publication.publish()
         except BaseException as exc:
             if publication is not None:
                 publication.abort(exc)
@@ -4486,6 +4602,9 @@ class SEIScraper:
                     settings=self.settings,
                 )
                 if output_path:
+                    coverage = getattr(self, "collection_coverage", None)
+                    if coverage is not None:
+                        coverage.snapshot_paths.setdefault(document_type.key, set()).add(Path(output_path).name)
                     self.logger.info(
                         "Processo %s: JSON do documento %s salvo em %s",
                         processo,
@@ -4687,6 +4806,9 @@ class SEIScraper:
                 if record.get("processo")
             }
             csv_path = self._save_preview_records_csv(records)
+            coverage = getattr(self, "collection_coverage", None)
+            if coverage is not None and coverage.current_block is not None and csv_path:
+                coverage.current_block["preview_rows"] = len(records)
             self.logger.info("Coleta PARCERIAS VIGENTES: %d registro(s) coletado(s).", len(records))
             if csv_path:
                 self.logger.info("CSV PARCERIAS VIGENTES gerado em: %s", csv_path)
@@ -4718,6 +4840,11 @@ class SEIScraper:
             )
             records = self._collect_descontinuadas_records_from_current_list(descricao_atual)
             csv_path = self._save_descontinuadas_records_csv(records)
+            coverage = getattr(self, "collection_coverage", None)
+            if coverage is not None and coverage.current_block is not None and csv_path:
+                normalized = Path(csv_path).with_name("parcerias_descontinuadas_normalizado_latest.csv")
+                if normalized.is_file():
+                    coverage.current_block["preview_rows"] = len(records)
             self.logger.info("Coleta PARCERIAS DESCONTINUADAS: %d registro(s) coletado(s).", len(records))
             if csv_path:
                 self.logger.info("CSV PARCERIAS DESCONTINUADAS gerado em: %s", csv_path)
