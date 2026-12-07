@@ -575,14 +575,15 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path, fallback_r
 def _admin_identity(record: Dict[str, Any], payload: Dict[str, Any]) -> DocumentIdentity:
     collection = payload.get("collection", {}) if isinstance(payload.get("collection"), dict) else {}
     snapshot = payload.get("snapshot", {}) if isinstance(payload.get("snapshot"), dict) else {}
-    document_id = _clean_spaces(collection.get("document_id")) or None
+    observed = identity_from_source_url(collection.get("source_url") or snapshot.get("url"))
+    document_id = _clean_spaces(collection.get("document_id")) or observed["document_id"]
     if document_id == _clean_spaces(record.get("processo")):
         document_id = None
     return DocumentIdentity(
         process_id=_clean_spaces(record.get("processo")),
         document_id=document_id,
-        candidate_id=_clean_spaces(collection.get("candidate_id")) or None,
-        source_url=_clean_spaces(collection.get("source_url") or snapshot.get("url")) or None,
+        candidate_id=_clean_spaces(collection.get("candidate_id")) or observed["candidate_id"],
+        source_url=observed["source_url"],
     )
 
 

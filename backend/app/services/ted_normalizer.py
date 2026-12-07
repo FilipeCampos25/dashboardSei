@@ -1267,8 +1267,7 @@ def apply_ted_canonical_selection(
         identity = DocumentIdentity.from_dict(record["identity"])
         gate_semantic = SemanticState.from_dict(record["document_gold_decision"]["semantic_state"])
         eligible = (
-            bool(identity.process_id)
-            and bool(identity.candidate_id)
+            identity.canonical_identity is not None
             and gate_semantic.publication is PublicationState.PUBLISHED
             and gate_semantic.function is DocumentFunctionState.INSTRUMENT
             and gate_semantic.resolved_function == TED_FUNCTION_INSTRUMENT
@@ -1289,34 +1288,36 @@ def apply_ted_canonical_selection(
 
     for process_id, process_records in groups.items():
         eligible_records = eligible_by_process.get(process_id, [])
-        candidate_ids = [DocumentIdentity.from_dict(record["identity"]).candidate_id for record in eligible_records]
-        duplicated_ids = {candidate_id for candidate_id in candidate_ids if candidate_ids.count(candidate_id) > 1}
-        competing = [
-            record for record in eligible_records
-            if DocumentIdentity.from_dict(record["identity"]).candidate_id not in duplicated_ids
+        candidates = [
+            CanonicalCandidate(
+                identity=DocumentIdentity.from_dict(record["identity"]),
+                score=record["ted_canonical_candidate"]["score"],
+            )
+            for record in eligible_records
         ]
+        keys = [candidate.identity.canonical_identity for candidate in candidates]
+        duplicated = {key for key in keys if keys.count(key) > 1}
+        duplicate_rows = {id(record) for record, key in zip(eligible_records, keys) if key in duplicated}
         decision = select_canonical(
-            [
-                CanonicalCandidate(
-                    identity=DocumentIdentity.from_dict(record["identity"]),
-                    score=_ted_canonical_score(record),
-                )
-                for record in competing
-            ],
+            (candidate for candidate, key in zip(candidates, keys) if key not in duplicated),
             threshold=threshold,
             min_margin=min_margin,
         )
-        winner_id = decision.winner_candidate_id
+        winner_key = decision.winner_identity.canonical_identity if decision.winner_identity else None
         for record in process_records:
             identity = DocumentIdentity.from_dict(record["identity"])
             gate_semantic = SemanticState.from_dict(record["document_gold_decision"]["semantic_state"])
             record["canonical_decision"] = decision.to_dict()
-            if gate_semantic.canonical is CanonicalState.INELIGIBLE:
+            if id(record) in duplicate_rows:
+                record["ted_canonical_candidate"] = {"eligible": False, "score": None}
+                record["document_gold_decision"]["reason_codes"].append("canonical.ineligible.duplicate_identity")
+                state = CanonicalState.UNRESOLVED
+            elif gate_semantic.canonical is CanonicalState.INELIGIBLE:
                 state = CanonicalState.INELIGIBLE
             elif not record["ted_canonical_candidate"]["eligible"]:
                 state = CanonicalState.UNRESOLVED
             elif decision.canonical_state is CanonicalState.SELECTED:
-                state = CanonicalState.SELECTED if identity.candidate_id == winner_id else CanonicalState.UNRESOLVED
+                state = CanonicalState.SELECTED if identity.canonical_identity == winner_key else CanonicalState.UNRESOLVED
             else:
                 state = decision.canonical_state
             _replace_canonical_state(record, state)

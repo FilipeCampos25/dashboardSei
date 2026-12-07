@@ -1090,7 +1090,7 @@ class ACTNormalizerTests(unittest.TestCase):
                         O objeto do presente Acordo de Cooperacao Tecnica e a realizacao da analise integrada de informacoes.
                     """,
                 },
-                "collection": {"chosen_documento": "Acordo de Cooperacao Tecnica 2 PRF (6451163)"},
+                "collection": {"chosen_documento": "Acordo de Cooperacao Tecnica 2 PRF (6451163)", "document_id": "6451163"},
             }
             extrato_payload = {
                 "processo": "08650.063489/2021-11",

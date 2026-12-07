@@ -53,8 +53,8 @@ class CandidateComparisonInput:
         object.__setattr__(self, "family", family)
         if not isinstance(self.identity, DocumentIdentity):
             raise TypeError("identity must be a DocumentIdentity")
-        if not self.identity.process_id or not self.identity.candidate_id:
-            raise ValueError("process_id and candidate_id must be present")
+        if self.identity.canonical_identity is None:
+            raise ValueError("a process and a document or attachment identity are required")
         for field_name in ("legacy_document_gold", "legacy_selected"):
             if getattr(self, field_name) is not None and not isinstance(getattr(self, field_name), bool):
                 raise TypeError(f"{field_name} must be a bool or None")
@@ -72,9 +72,9 @@ def build_comparison_report(inputs: Iterable[CandidateComparisonInput]) -> dict[
     items = tuple(inputs)
     if any(not isinstance(item, CandidateComparisonInput) for item in items):
         raise TypeError("inputs must contain only CandidateComparisonInput values")
-    keys = [(item.family, item.identity.process_id, item.identity.candidate_id) for item in items]
+    keys = [(item.family, item.identity.canonical_identity) for item in items]
     if len(keys) != len(set(keys)):
-        raise ValueError("candidate_id must be unique within family and process")
+        raise ValueError("canonical identity must be unique within family and process")
 
     groups: dict[tuple[str, str], list[CandidateComparisonInput]] = defaultdict(list)
     for item in items:
@@ -85,9 +85,9 @@ def build_comparison_report(inputs: Iterable[CandidateComparisonInput]) -> dict[
         decisions = {serialize_canonical(item.canonical_decision) for item in group if item.canonical_decision is not None}
         if len(decisions) > 1:
             raise ValueError("a family/process cannot contain conflicting canonical decisions")
-        legacy_winners = {item.identity.candidate_id for item in group if item.legacy_selected is True}
+        legacy_winners = {item.identity.canonical_identity for item in group if item.legacy_selected is True}
         canonical = next((item.canonical_decision for item in group if item.canonical_decision is not None), None)
-        v2_winner = canonical.winner_candidate_id if canonical is not None else None
+        v2_winner = canonical.winner_identity.canonical_identity if canonical and canonical.winner_identity else None
         winner_changed = canonical is not None and canonical.canonical_state is CanonicalState.SELECTED and legacy_winners != {v2_winner}
         legacy_has_winner = bool(legacy_winners)
         for item in group:
@@ -100,7 +100,7 @@ def build_comparison_report(inputs: Iterable[CandidateComparisonInput]) -> dict[
                 )
             )
 
-    rows.sort(key=lambda row: (row["family"], row["process_id"], row["candidate_id"], row["document_id"] or ""))
+    rows.sort(key=lambda row: (row["family"], row["process_id"], row["candidate_id"] or "", row["document_id"] or ""))
     return {
         "schema_version": SCHEMA_VERSION,
         "candidates": rows,
@@ -128,7 +128,10 @@ def _candidate_row(
     else:
         canonical_state = canonical.canonical_state.value
         canonical_reason = canonical.reason.value
-        v2_selected = canonical.winner_candidate_id == item.identity.candidate_id
+        v2_selected = (
+            canonical.winner_identity is not None
+            and canonical.winner_identity.canonical_identity == item.identity.canonical_identity
+        )
 
     state, reason = _comparison(item, gate_eligible, canonical, v2_selected, winner_changed, legacy_has_winner)
     return {

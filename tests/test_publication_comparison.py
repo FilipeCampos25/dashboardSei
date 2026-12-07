@@ -32,6 +32,28 @@ FIXTURE = Path(__file__).parent / "fixtures" / "publication_comparison_snapshot.
 
 
 class PublicationComparisonTests(unittest.TestCase):
+    def test_internal_winner_is_distinguished_from_other_internal_documents(self):
+        identities = [DocumentIdentity("P", document_id="123"), DocumentIdentity("P", document_id="456")]
+        decision = select_canonical(
+            [CanonicalCandidate(identities[0], 10), CanonicalCandidate(identities[1], 5)],
+            threshold=5, min_margin=1,
+        )
+        state = self._input("ted", "P", "sample", True, True, True, None).gate_decision.semantic_state
+        rows = build_comparison_report([
+            CandidateComparisonInput(
+                "ted", identity, True, idx == 0,
+                evaluate_document_gold(
+                    identity=identity,
+                    acquisition=AcquisitionState(DiscoveryState.FOUND, OpeningState.OPENED, AccessState.ACCESSIBLE, ExtractionState.EXTRACTED),
+                    semantic=state, has_verifiable_content=True,
+                ),
+                decision,
+            )
+            for idx, identity in enumerate(identities)
+        ])["candidates"]
+        self.assertEqual([("123", True), ("456", False)], [(r["document_id"], r["v2_selected"]) for r in rows])
+        self.assertTrue(all(r["comparison_state"] == "AGREEMENT" for r in rows))
+
     def test_snapshot_covers_candidate_states_family_summaries_and_stable_reasons(self) -> None:
         inputs = self._scenario()
         report = build_comparison_report(inputs)

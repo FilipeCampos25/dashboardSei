@@ -30,7 +30,7 @@ class ACTHandlerTests(unittest.TestCase):
             "tables": [{"rows": [["Clausula", "Valor"], ["Objeto", "Cooperacao tecnica"]]}],
             "extraction_mode": "html_dom",
             "title": "Acordo de Cooperacao Tecnica No 1/2026",
-            "url": "https://sei.exemplo/documento",
+            "url": "https://sei.exemplo/documento?id_documento=123456",
         }
         settings = SimpleNamespace(export_raw_fields_csv=False)
         logger = logging.getLogger("act-handler-test")

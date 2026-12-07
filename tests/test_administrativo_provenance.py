@@ -24,6 +24,24 @@ from app.services.semantic_states import PublicationState
 
 
 class AdministrativoProvenanceTests(unittest.TestCase):
+    def test_legacy_urls_supply_typed_identity_to_administrative_evidence(self):
+        for title in ("Memorando", "Ofício", "Despacho", "Nota Técnica"):
+            for query, document, attachment in (("id_documento=123", "123", None),
+                                                 ("id_documento=456&id_anexo=123", "456", "123")):
+                with self.subTest(title=title, query=query):
+                    payload = self._payload()
+                    payload.pop("collection", None)
+                    payload["snapshot"]["title"] = title
+                    payload["snapshot"]["url"] = "https://sei.example/x?" + query
+                    legacy = build_normalized_record(payload, Path("renamed.json"))
+                    record = build_administrativo_v2_record(legacy, payload, source_path="renamed.json")
+                    self.assertEqual(document, record["identity"]["document_id"])
+                    self.assertEqual(attachment, record["identity"]["candidate_id"])
+                    fields = self._fields(record)
+                    sources = [e.source_document for f in fields.values() for e in f.evidences if e.source_document]
+                    self.assertTrue(sources)
+                    self.assertTrue(all(s.to_dict() == record["identity"] for s in sources))
+
     def test_document_raw_location_and_legacy_values_are_preserved(self) -> None:
         payload = self._payload()
         legacy = build_normalized_record(payload, Path("administrativo.json"))

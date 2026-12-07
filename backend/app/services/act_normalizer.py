@@ -2272,21 +2272,6 @@ def _act_document_identity(record: Dict[str, Any], payload: Dict[str, Any]) -> D
     )
 
 
-def _act_canonical_identity(record: Dict[str, Any], payload: Dict[str, Any]) -> DocumentIdentity:
-    """Return the common-selector identity, with a stable local candidate fallback."""
-
-    identity = _act_document_identity(record, payload)
-    if identity.candidate_id:
-        return identity
-    candidate_path = Path(str(record.get("candidate_json_path", "") or record.get("json_path", "")))
-    return DocumentIdentity(
-        process_id=identity.process_id,
-        document_id=identity.document_id,
-        candidate_id=candidate_path.stem or None,
-        source_url=identity.source_url,
-    )
-
-
 def _act_field_evidences(
     field_name: str,
     field: Dict[str, Any],
@@ -2712,14 +2697,12 @@ def _synchronize_act_tracking_records(
         for record in audit_records
         if _tracking_path_key(record.get("candidate_json_path"))
     }
-    audit_by_identity = {
-        (
-            _clean_spaces(str(record.get("processo", "") or "")),
-            _clean_spaces(str(record.get("canonical_candidate_id", "") or "")),
-        ): record
-        for record in audit_records
-        if record.get("canonical_candidate_id")
-    }
+    audit_by_identity = {}
+    for record in audit_records:
+        if record.get("canonical_key"):
+            key = (record["processo"], record["canonical_key"])
+            # Only an exact artifact reference can distinguish repeated rows.
+            audit_by_identity[key] = None if key in audit_by_identity else record
     synchronized_fields = (
         "publication_status",
         "normalization_status",
@@ -2732,11 +2715,8 @@ def _synchronize_act_tracking_records(
     for tracking_record in tracking_records:
         audit_record = audit_by_path.get(_tracking_path_key(tracking_record.get("json_path")))
         if audit_record is None:
-            identity = (
-                _clean_spaces(str(tracking_record.get("processo", "") or "")),
-                _clean_spaces(str(tracking_record.get("candidate_id", "") or "")),
-            )
-            audit_record = audit_by_identity.get(identity)
+            identity = _act_document_identity(tracking_record, {"collection": tracking_record})
+            audit_record = audit_by_identity.get(identity.canonical_identity)
         if audit_record is None:
             continue
         for field in synchronized_fields:
@@ -2772,37 +2752,54 @@ def export_normalized_csv(
 
     canonical_records: List[Dict[str, Any]] = []
     for processo, records in grouped.items():
-        canonical_candidates = [
+        identities = {
+            id(record): _act_document_identity(record, payloads_by_record[id(record)])
+            for record in records
+        }
+        semantic_candidates = [
             record
             for record in records
             if record.get("doc_class") == DOC_CLASS_ACT_FINAL
             and record.get("validation_status") == VALIDATION_STATUS_VALID
             and record.get("is_canonical_candidate") is True
         ]
+        keys = [identities[id(record)].canonical_identity for record in semantic_candidates]
+        repeated = {key for key in keys if key is not None and keys.count(key) > 1}
+        identity_rejections = {}
+        canonical_candidates = []
+        for record, key in zip(semantic_candidates, keys):
+            if key is None:
+                identity_rejections[id(record)] = "canonical.ineligible.missing_identity"
+            elif key in repeated:
+                identity_rejections[id(record)] = "canonical.ineligible.duplicate_identity"
+            else:
+                canonical_candidates.append(record)
+        competing = {id(record) for record in canonical_candidates}
         candidates = [
             CanonicalCandidate(
-                identity=_act_canonical_identity(record, payloads_by_record[id(record)]),
+                identity=identities[id(record)],
                 score=int(record.get("canonical_score", 0) or 0),
             )
             for record in canonical_candidates
         ]
         decision = select_canonical(candidates, threshold=threshold, min_margin=min_margin)
-        winner_id = decision.winner_candidate_id
+        winner_key = decision.winner_identity.canonical_identity if decision.winner_identity else None
         for record in records:
-            record["canonical_candidate_id"] = _act_canonical_identity(
-                record, payloads_by_record[id(record)]
-            ).candidate_id or ""
+            identity = identities[id(record)]
+            record["canonical_candidate_id"] = identity.candidate_id or ""
+            record["canonical_key"] = identity.canonical_key or ""
             record["canonical_decision"] = decision.to_dict()
             record["canonical_state"] = (
                 decision.canonical_state.value
-                if record in canonical_candidates
+                if id(record) in competing
                 else CanonicalState.INELIGIBLE.value
             )
             record["canonical_reason"] = (
                 decision.reason.value
-                if record in canonical_candidates
+                if id(record) in competing
                 else str(
-                    record.get("affinity_reason_code", "")
+                    identity_rejections.get(id(record))
+                    or record.get("affinity_reason_code", "")
                     or record.get("function_reason", "")
                     or record.get("classification_reason", "")
                     or record.get("discard_reason", "")
@@ -2819,7 +2816,7 @@ def export_normalized_csv(
             (
                 record
                 for record in canonical_candidates
-                if _act_canonical_identity(record, payloads_by_record[id(record)]).candidate_id == winner_id
+                if identities[id(record)].canonical_identity == winner_key
             ),
             None,
         )
@@ -2832,7 +2829,7 @@ def export_normalized_csv(
                     _log(logger, "warning", "Normalizador ACT: falha ao remover alias nao canonico %s (%s).", alias_path, exc)
             for record in records:
                 record["publication_status"] = PUBLICATION_STATUS_SILVER
-                if record in canonical_candidates:
+                if id(record) in competing:
                     record["normalization_status"] = "retido_selecao_nao_resolvida"
                     record["canon_rejection_reason"] = decision.reason.value
                 else:
@@ -2860,7 +2857,11 @@ def export_normalized_csv(
                 record["canon_rejection_reason"] = ""
                 _refresh_contract(record)
                 canonical_records.append(record)
-            elif record.get("doc_class") == DOC_CLASS_ACT_FINAL and record.get("validation_status") == VALIDATION_STATUS_VALID:
+            elif (
+                id(record) not in identity_rejections
+                and record.get("doc_class") == DOC_CLASS_ACT_FINAL
+                and record.get("validation_status") == VALIDATION_STATUS_VALID
+            ):
                 record["normalization_status"] = "descartado_por_desempate"
                 record["publication_status"] = PUBLICATION_STATUS_SILVER
                 record["discard_reason"] = "act_final_nao_canonico"
@@ -2873,9 +2874,10 @@ def export_normalized_csv(
                 if not record.get("discard_reason"):
                     record["discard_reason"] = record.get("doc_class", "")
                 if not record.get("canon_rejection_reason"):
-                    record["canon_rejection_reason"] = record.get("classification_reason", "") or record.get(
-                        "discard_reason",
-                        "",
+                    record["canon_rejection_reason"] = (
+                        identity_rejections.get(id(record))
+                        or record.get("classification_reason", "")
+                        or record.get("discard_reason", "")
                     )
                 _refresh_contract(record)
         _log(logger, "info", "Normalizador ACT: processo %s canonico=%s.", processo, canonical.get("json_path", ""))
@@ -2950,6 +2952,7 @@ def export_normalized_csv(
         "text_chars",
         "canonical_score",
         "canonical_candidate_id",
+        "canonical_key",
         "canonical_state",
         "canonical_reason",
         "canonical_selection_reason",
@@ -3000,6 +3003,7 @@ def export_normalized_csv(
 
     normalized_columns = [
         "canonical_candidate_id",
+        "canonical_key",
         "numero_acordo",
         "processo",
         "data_assinatura",

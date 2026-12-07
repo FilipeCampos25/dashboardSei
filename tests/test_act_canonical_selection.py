@@ -87,6 +87,35 @@ class ACTCanonicalSelectionTests(unittest.TestCase):
         )
         self.assertTrue(all(row["publication_status"] == "retained_silver" for row in rows))
 
+    def test_internal_document_survives_renaming_and_does_not_collide_with_attachment(self):
+        for name in ("tree_rank_001", "tree_rank_009"):
+            internal = self._payload("")
+            internal["collection"]["document_id"] = "123"
+            attachment = self._payload("123")
+            tracking = [
+                {"processo": self.process_id, "document_id": "123"},
+                {"processo": self.process_id, "candidate_id": "123"},
+            ]
+            rows, normalized = self._run_payloads(
+                {name: internal, "attachment": attachment}, {"": 80, "123": 60},
+                threshold=50, margin=5, tracking_records=tracking,
+            )
+            self.assertEqual(["document:123"], [r["canonical_key"] for r in normalized])
+            self.assertEqual([""], [r["canonical_candidate_id"] for r in normalized])
+            self.assertEqual({"document:123", "attachment:123"}, {r["canonical_key"] for r in rows})
+            self.assertEqual(["published_gold", "retained_silver"], [r["publication_status"] for r in tracking])
+
+    def test_missing_and_repeated_identity_stay_out_of_the_dispute(self):
+        repeated = self._payload("")
+        repeated["collection"]["document_id"] = "123"
+        rows, normalized = self._run_payloads(
+            {"first": repeated, "copy": repeated, "unknown": self._payload(""), "valid": self._payload("456")},
+            {"": 80, "456": 60}, threshold=50, margin=5,
+        )
+        self.assertEqual(["456"], [r["canonical_candidate_id"] for r in normalized])
+        self.assertEqual(2, sum(r["canonical_reason"] == "canonical.ineligible.duplicate_identity" for r in rows))
+        self.assertEqual(1, sum(r["canonical_reason"] == "canonical.ineligible.missing_identity" for r in rows))
+
     def test_final_decision_synchronizes_winner_and_losers_to_tracking(self) -> None:
         tracking = self._tracking_records("A", "B", "C")
         rows, normalized = self._run(

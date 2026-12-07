@@ -15,8 +15,10 @@ from app.services.act_normalizer import (
     DOC_CLASS_ACT_FINAL,
     PUBLICATION_STATUS_GOLD,
     VALIDATION_STATUS_VALID,
+    _act_document_identity,
     build_normalized_record,
 )
+from app.services.normalization_contract import DocumentIdentity
 
 
 SHADOW_SCORING_VERSION = "act-shadow-v1"
@@ -90,13 +92,8 @@ def _file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _candidate_id(record: Dict[str, Any]) -> str:
-    path = Path(str(record.get("candidate_json_path", "") or record.get("json_path", "")))
-    payload = record.get("payload", {}) or {}
-    snapshot = payload.get("snapshot", {}) or {}
-    url = str(snapshot.get("url", "") or "")
-    match = re.search(r"[?&](?:id_documento|id_anexo)=([^&]+)", url)
-    return match.group(1) if match else path.stem
+def _candidate_label(identity: DocumentIdentity) -> str:
+    return identity.candidate_id or identity.document_id or ""
 
 
 def _title(record: Dict[str, Any]) -> str:
@@ -352,8 +349,10 @@ def _inventory_rows(output_dir: Path, candidates: List[Dict[str, Any]]) -> List[
         matched_titles.add(key)
         shadow = record.get("shadow_score", {}) or {}
         current = record.get("current_breakdown", {}) or {}
+        identity = _act_document_identity(record, payload)
         rows.append({
-            "processo": record.get("processo", ""), "candidate_id": _candidate_id(record),
+            "processo": record.get("processo", ""), "candidate_id": identity.candidate_id or "",
+            "document_id": identity.document_id or "", "canonical_key": identity.canonical_key or "",
             "title": title, "normalized_title": comparison_text(title), "source": collection.get("found_in", ""),
             "snapshot_mode": record.get("snapshot_mode", ""), "doc_class": record.get("doc_class", ""),
             "content_excerpt": re.sub(r"\s+", " ", str((payload.get("snapshot", {}) or {}).get("text", "")))[:500],
@@ -370,7 +369,8 @@ def _inventory_rows(output_dir: Path, candidates: List[Dict[str, Any]]) -> List[
         if key in matched_titles:
             continue
         rows.append({
-            "processo": discovery.get("processo", ""), "candidate_id": "", "title": discovery.get("title", ""),
+            "processo": discovery.get("processo", ""), "candidate_id": "", "document_id": "", "canonical_key": "",
+            "title": discovery.get("title", ""),
             "normalized_title": comparison_text(discovery.get("title", "")), "source": discovery.get("source", ""),
             "snapshot_mode": "", "doc_class": "", "content_excerpt": "", "text_chars": 0,
             "tree_score": discovery.get("tree_score", ""), "persisted_current_score": "", "recalculated_current_score": "",
@@ -420,7 +420,14 @@ def export_shadow_report(output_dir: Path, logger: Any = None) -> Dict[str, Any]
         margin = int(winner["shadow_score"]["score"]) - runner_score if winner is not None and runner_score is not None else None
         abstained = winner is None or (margin is not None and margin < SHADOW_MINIMUM_MARGIN)
         proposed = None if abstained else winner
-        changed = bool(proposed and current and _candidate_id(proposed) != _candidate_id(current)) or bool(proposed and not current)
+        identities = {id(item): _act_document_identity(item, item.get("payload", {})) for item in records}
+        current_identity = identities.get(id(current))
+        proposed_identity = identities.get(id(proposed))
+        current_key = current_identity.canonical_identity if current_identity else None
+        proposed_key = proposed_identity.canonical_identity if proposed_identity else None
+        changed = proposed is not None and proposed is not current and (
+            proposed_key is None or proposed_key != current_key
+        )
         delta = _field_delta(current, proposed)
         preview = previews.get(processo, {})
         current_compatibility = _compatibility(current, preview)
@@ -428,15 +435,19 @@ def export_shadow_report(output_dir: Path, logger: Any = None) -> Dict[str, Any]
         confidence = "abstained" if abstained else ("high" if margin is None or margin >= 60 else "medium")
         detail = {
             "processo": processo, "preview": preview, "shadow_scoring_version": SHADOW_SCORING_VERSION,
-            "current_selected_candidate": _candidate_id(current) if current else "",
-            "shadow_selected_candidate": _candidate_id(proposed) if proposed else "",
+            "current_selected_candidate": _candidate_label(current_identity) if current_identity else "",
+            "shadow_selected_candidate": _candidate_label(proposed_identity) if proposed_identity else "",
+            "current_canonical_key": current_identity.canonical_key if current_identity else None,
+            "shadow_canonical_key": proposed_identity.canonical_key if proposed_identity else None,
             "shadow_abstained": abstained, "shadow_margin": margin, "minimum_margin": SHADOW_MINIMUM_MARGIN,
             "winner_changed": changed, "review_required": changed or abstained,
             "severity": "high" if changed else ("medium" if abstained else "none"), "field_delta": delta,
             "confidence": confidence, "current_compatibility": current_compatibility,
             "shadow_compatibility": shadow_compatibility,
             "candidates": [{
-                "candidate_id": _candidate_id(item), "title": _title(item), "candidate_json_path": item.get("candidate_json_path", ""),
+                "candidate_id": identities[id(item)].candidate_id, "document_id": identities[id(item)].document_id,
+                "canonical_key": identities[id(item)].canonical_key,
+                "title": _title(item), "candidate_json_path": item.get("candidate_json_path", ""),
                 "persisted_current_score": item.get("persisted_canonical_score", ""), "current_score_breakdown": item["current_breakdown"],
                 "shadow_score_breakdown": item["shadow_score"], "is_current": item is current, "is_shadow": item is proposed,
                 "fields": _candidate_fields(item), "candidate_hash": _file_hash(Path(str(item.get("candidate_json_path", "")))),
@@ -448,6 +459,7 @@ def export_shadow_report(output_dir: Path, logger: Any = None) -> Dict[str, Any]
             "current_selected_candidate": detail["current_selected_candidate"], "current_title": _title(current) if current else "",
             "current_score": current.get("persisted_canonical_score", "") if current else "",
             "shadow_selected_candidate": detail["shadow_selected_candidate"], "shadow_title": _title(proposed) if proposed else "",
+            "current_canonical_key": detail["current_canonical_key"], "shadow_canonical_key": detail["shadow_canonical_key"],
             "shadow_score": proposed["shadow_score"]["score"] if proposed else "", "shadow_margin": "" if margin is None else margin,
             "winner_changed": changed, "shadow_abstained": abstained, "review_required": detail["review_required"],
             "severity": detail["severity"], "confidence": confidence,

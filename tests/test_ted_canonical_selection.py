@@ -175,6 +175,26 @@ class TEDCanonicalSelectionMatrixTests(unittest.TestCase):
         )
         self.assertEqual(forward_outcomes, reverse_outcomes)
 
+    def test_internal_ted_beats_attachment_with_same_numeric_id(self):
+        internal = self.record("P1", "", quality="high")
+        internal["identity"].update(document_id="123", candidate_id=None)
+        attachment = self.record("P1", "123", quality="medium")
+        selected = apply_ted_canonical_selection([internal, attachment])
+        self.assertEqual(["SELECTED", "UNRESOLVED"], [r["semantic_state"]["canonical"] for r in selected])
+        decision = selected[0]["canonical_decision"]
+        self.assertIsNone(decision["winner_candidate_id"])
+        self.assertEqual("123", decision["winner_identity"]["document_id"])
+
+    def test_repeated_internal_ted_is_not_a_runner_up_or_winner(self):
+        internal = self.record("P1", "", quality="high")
+        internal["identity"].update(document_id="123", candidate_id=None)
+        rows = apply_ted_canonical_selection([internal, copy.deepcopy(internal), self.record("P1", "A", quality="medium")])
+        self.assertEqual(["UNRESOLVED", "UNRESOLVED", "SELECTED"], [r["semantic_state"]["canonical"] for r in rows])
+        self.assertTrue(all(not r["ted_canonical_candidate"]["eligible"] for r in rows[:2]))
+        for row in rows[:2]:
+            self.assertIn("canonical.ineligible.duplicate_identity", row["document_gold_decision"]["reason_codes"])
+            self.assertEqual("BLOCKED", row["document_gold_decision"]["semantic_state"]["publication"])
+
     @staticmethod
     def winner_count(records: list[dict], process_id: str) -> int:
         return sum(
@@ -200,7 +220,7 @@ class TEDCanonicalSelectionMatrixTests(unittest.TestCase):
         }
         identity = {
             "process_id": process_id,
-            "document_id": f"D-{candidate_id}",
+            "document_id": f"D-{candidate_id}" if candidate_id else None,
             "candidate_id": candidate_id,
             "source_url": None,
         }
