@@ -5,10 +5,13 @@ import unicodedata
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+from app.documents.common import maybe_fix_mojibake
 from app.services.semantic_states import AffinityState
 
-AFFINITY_RULE_VERSION = "act-process-affinity-v2"
+AFFINITY_RULE_VERSION = "act-process-affinity-v3"
+_ACQUISITION_AFFINITY_VERSION = "act-process-affinity-v2"
 PROCESS_PATTERN = re.compile(r"(?<!\d)(\d{5}\.\d{6}/\d{4}-\d{2})(?!\d)")
+_PROCESS_LABEL = r"processo(?:\s+(?:inpe|sei|mcti|md))?(?:\s+(?:n[.o°]*|numero))?\s*[-:]?\s*$"
 
 
 def _spaces(value: Any) -> str:
@@ -75,7 +78,26 @@ def _label_and_role(context: str, zone: str) -> tuple[str, str]:
     return "unlabeled_process", "unknown"
 
 
-def _content_occurrences(snapshot: Dict[str, Any], collection: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _local_process_label(text: str, position: int, zone: str) -> tuple[str, str]:
+    prefix = _norm(maybe_fix_mojibake(text[max(0, position - 150):position]))
+    if re.search(rf"\breferencia:\s*{_PROCESS_LABEL}", prefix):
+        return "reference_footer", "origin"
+    line_prefix = _norm(maybe_fix_mojibake(text[text.rfind("\n", 0, position) + 1:position]))
+    if zone == "header" and (
+        re.search(rf"(?:^|[.;]\s+){_PROCESS_LABEL}", line_prefix)
+        or re.match(rf"^acordo de cooperacao(?: tecnica)?\s*\(\s*{_PROCESS_LABEL}", line_prefix)
+    ):
+        return "institutional_process_header", "related"
+    if re.search(r"processo\s+(?:relacionado|do parceiro|administrativo)\s*:?\s*$", prefix):
+        return "related_process", "related"
+    if re.search(rf"\b{_PROCESS_LABEL}", prefix):
+        return "labeled_process", "cited"
+    return "unlabeled_process", "unknown"
+
+
+def _content_occurrences(
+    snapshot: Dict[str, Any], collection: Dict[str, Any], *, contextual_references: bool
+) -> List[Dict[str, Any]]:
     occurrences: List[Dict[str, Any]] = []
     sources = (
         ("snapshot_title", str(snapshot.get("title", "") or ""), "title_tree"),
@@ -86,7 +108,10 @@ def _content_occurrences(snapshot: Dict[str, Any], collection: Dict[str, Any]) -
         for match in PROCESS_PATTERN.finditer(text):
             evidence = _context(text, match.start(), match.end())
             zone = fixed_zone or _zone(text, match.start(), evidence)
-            label, role = _label_and_role(evidence, zone)
+            if contextual_references:
+                label, role = _local_process_label(text, match.start(), zone)
+            else:
+                label, role = _label_and_role(evidence, zone)
             occurrences.append(
                 {
                     "process": match.group(1),
@@ -168,7 +193,9 @@ def _metadata_evidence(
     return evidence
 
 
-def _origin_candidate(occurrences: List[Dict[str, Any]], metadata: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _origin_candidate(
+    occurrences: List[Dict[str, Any]], metadata: List[Dict[str, Any]], *, contextual_references: bool
+) -> Dict[str, Any]:
     candidates: List[Dict[str, Any]] = []
     for item in metadata:
         if item.get("role") == "origin" and item.get("process"):
@@ -182,10 +209,10 @@ def _origin_candidate(occurrences: List[Dict[str, Any]], metadata: List[Dict[str
         if (
             item["zone"] == "authentication_footer"
             and item["label"] == "reference_footer"
-            and re.search(
+            and (contextual_references or re.search(
                 rf"referencia:\s*processo(?:\s+n)?\s*{re.escape(item['process'])}",
                 _norm(item["context"]),
-            )
+            ))
         ):
             score, confidence = 110, "high"
         elif item["zone"] == "header" and item["label"] == "institutional_process_header":
@@ -207,18 +234,28 @@ def _origin_candidate(occurrences: List[Dict[str, Any]], metadata: List[Dict[str
 
 
 def assess_act_process_affinity(
-    snapshot: Dict[str, Any], *, current_process: str, collection: Optional[Dict[str, Any]] = None
+    snapshot: Dict[str, Any], *, current_process: str, collection: Optional[Dict[str, Any]] = None,
+    contextual_references: bool = True,
 ) -> Dict[str, Any]:
-    """Produce a shadow-only, evidence-preserving ACT/process affinity diagnosis."""
+    """Assess ACT/process affinity while preserving the evidence for each occurrence."""
     collection = collection or {}
     current_process = _spaces(current_process)
-    occurrences = _content_occurrences(snapshot, collection)
+    occurrences = _content_occurrences(snapshot, collection, contextual_references=contextual_references)
     metadata = _metadata_evidence(current_process, snapshot, collection)
     current_occurrences = [item for item in occurrences if item["process"] == current_process]
     external_occurrences = [item for item in occurrences if item["process"] != current_process]
-    origin = _origin_candidate(occurrences, metadata)
+    origin = _origin_candidate(occurrences, metadata, contextual_references=contextual_references)
 
-    strong_current_zone = any(item["zone"] in {"header", "authentication_footer"} for item in current_occurrences)
+    if contextual_references:
+        strong_current_zone = any(
+            (item["zone"], item["label"]) in {
+                ("header", "institutional_process_header"),
+                ("authentication_footer", "reference_footer"),
+            }
+            for item in current_occurrences
+        )
+    else:
+        strong_current_zone = any(item["zone"] in {"header", "authentication_footer"} for item in current_occurrences)
     strong_current_metadata = any(
         item.get("process") == current_process and item.get("proves_origin") for item in metadata
     )
@@ -316,6 +353,6 @@ def assess_act_process_affinity(
         "canonical_eligible": eligible,
         "reason_code": reason_code,
         "affinity_evidence": evidence,
-        "affinity_rule_version": AFFINITY_RULE_VERSION,
+        "affinity_rule_version": AFFINITY_RULE_VERSION if contextual_references else _ACQUISITION_AFFINITY_VERSION,
         "shadow_only": False,
     }

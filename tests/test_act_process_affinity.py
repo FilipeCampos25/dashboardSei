@@ -156,6 +156,36 @@ class ActProcessAffinityTests(unittest.TestCase):
         self.assertFalse(result["canonical_eligible"])
         self.assertEqual(result["reason_code"], "act.affinity.related")
 
+    def test_early_preamble_reference_does_not_override_the_process_header(self) -> None:
+        host = "99999.000001/2099-00"
+        other = "99999.000002/2099-00"
+        snapshot = {
+            "title": "Acordo de Cooperação Técnica",
+            "text": (
+                f"Processo nº {host}\n"
+                "Acordo de Cooperação Técnica que entre si celebram o CENSIPAM e a entidade parceira.\n"
+                f"Tendo em vista o que consta no processo nº {other}, resolvem celebrar o acordo.\n"
+                "CLÁUSULA PRIMEIRA - DO OBJETO.\n"
+            ),
+        }
+        result = classify_act_snapshot(snapshot, processo=host)
+        affinity = result["process_affinity"]
+        self.assertTrue(result["is_canonical_candidate"])
+        self.assertEqual(host, affinity["origin_process"]["process"])
+        self.assertEqual([other], [item["process"] for item in affinity["mentioned_processes"]])
+
+        cited_as_host = classify_act_snapshot(snapshot, processo=other)
+        self.assertFalse(cited_as_host["is_canonical_candidate"])
+        self.assertEqual("probable_external_document", cited_as_host["process_affinity"]["affinity_status"])
+
+    def test_distinct_process_headers_remain_contradictory(self) -> None:
+        host = "99999.000001/2099-00"
+        other = "99999.000002/2099-00"
+        snapshot = {"text": f"Processo nº {host}\nProcesso nº {other}\n"}
+        affinity = assess_act_process_affinity(snapshot, current_process=host)
+        self.assertEqual("ambiguous", affinity["affinity_status"])
+        self.assertFalse(affinity["canonical_eligible"])
+
     def test_body_mention_is_not_origin_evidence(self) -> None:
         mentioned = "60090.000003/2026-00"
         result = assess_act_process_affinity(

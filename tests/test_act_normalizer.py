@@ -23,6 +23,7 @@ from app.services.act_normalizer import (
     VALIDATION_STATUS_VALID,
     build_act_v2_record,
     build_normalized_record,
+    canonical_score_breakdown,
     classify_act_snapshot,
     classify_cooperation_snapshot,
     export_normalized_csv,
@@ -33,6 +34,115 @@ from tests.fixture_loader import load_fixture
 
 
 class ACTNormalizerTests(unittest.TestCase):
+    process_id = "99999.000001/2099-00"
+    act_title = "Acordo de Cooperação Técnica nº 1/2099"
+
+    def _act_payload(self, *, preamble: str = "", cover: str = "", stamp: str = "") -> dict:
+        return {
+            "processo": self.process_id,
+            "requested_type": "act",
+            "snapshot": {
+                "title": self.act_title,
+                "text": (
+                    f"{cover}\n{self.act_title}\n{stamp}\nProcesso nº {self.process_id}\n"
+                    "Acordo de Cooperação Técnica que entre si celebram o CENSIPAM e a instituição parceira.\n"
+                    f"{preamble}\n"
+                    "CLÁUSULA PRIMEIRA - DO OBJETO\nExecutar atividades conjuntas.\n"
+                    "CLÁUSULA SEGUNDA - DA VIGÊNCIA\nO presente acordo vigorará por 24 meses.\n"
+                    "Documento assinado eletronicamente em 01/02/2099."
+                ),
+            },
+            "collection": {"document_id": "synthetic-document"},
+        }
+
+    def test_contract_references_are_neutral_in_the_official_score(self) -> None:
+        clean = self._act_payload()
+        clean_score = build_normalized_record(clean, Path("clean.json"))["canonical_score"]
+        for rule, description in (
+            ("portaria", "Portaria própria designará os gestores do acordo."),
+            ("plano_de_trabalho", "Plano de Trabalho anexo integra as obrigações deste acordo."),
+            ("publicacao", "Os gestores atuarão a partir da publicação deste instrumento."),
+            ("reuniao", "A reunião de acompanhamento ocorrerá no início da execução."),
+            ("termo_aditivo", "A revisão das obrigações exige termo aditivo."),
+            ("termo_de_adesao", "A participação de entidades convidadas exigirá termo de adesão."),
+        ):
+            with self.subTest(rule=rule):
+                payload = self._act_payload(preamble=description)
+                record = build_normalized_record(payload, Path("act.json"))
+                breakdown = canonical_score_breakdown(payload, record)
+                self.assertEqual(VALIDATION_STATUS_VALID, record["validation_status"])
+                self.assertEqual(clean_score, record["canonical_score"])
+                self.assertEqual(clean_score, breakdown["score"])
+                self.assertIn(
+                    (f"opening_reference_{rule}", 0),
+                    [(entry["rule"], entry["points"]) for entry in breakdown["contributions"]],
+                )
+
+    def test_competing_document_headings_veto_even_with_complete_agreement_text(self) -> None:
+        for cover, expected in (
+            ("Portaria de designação dos gestores do ACT", "email_outro"),
+            ("Plano de Trabalho do Acordo de Cooperação Técnica", "plano_trabalho"),
+            ("Minuta de Acordo de Cooperação Técnica", "minuta"),
+            ("Extrato do Acordo de Cooperação Técnica", "extrato"),
+            ("Primeiro Termo Aditivo ao Acordo de Cooperação Técnica", "termo_aditivo"),
+            ("Termo de Adesão ao Acordo de Cooperação Técnica", "termo_adesao"),
+            ("Nota Técnica sobre o Acordo de Cooperação Técnica", "nota_tecnica"),
+            ("Assunto: Encaminhamento de acordo", "documento_administrativo_relacionado"),
+        ):
+            with self.subTest(expected=expected):
+                payload = self._act_payload(cover=cover)
+                record = build_normalized_record(payload, Path("related.json"))
+                self.assertEqual(expected, record["doc_class"])
+                self.assertFalse(record["is_canonical_candidate"])
+                self.assertEqual(PUBLICATION_STATUS_SILVER, record["publication_status"])
+                self.assertEqual(-1000, record["canonical_score"])
+
+    def test_draft_stamp_and_conflicting_tree_label_are_ineligible(self) -> None:
+        stamped = self._act_payload(stamp="MINUTA")
+        cases = [(stamped, "minuta")]
+        for label, expected in (
+            (f"{self.act_title} — Termo Aditivo", "termo_aditivo"),
+            (f"{self.act_title} [MINUTA]", "minuta"),
+            (f"{self.act_title} MINUTA", "minuta"),
+            (f"Anexo: Minuta do {self.act_title}", "minuta"),
+        ):
+            payload = self._act_payload()
+            payload["collection"]["chosen_documento"] = label
+            cases.append((payload, expected))
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                record = build_normalized_record(payload, Path("conflict.json"))
+                self.assertEqual(expected, record["doc_class"])
+                self.assertFalse(record["is_canonical_candidate"])
+
+    def test_contextual_review_preserves_the_acquisition_classification(self) -> None:
+        payload = self._act_payload()
+        # This mention falls in the shared acquisition classifier's short lead.
+        payload["snapshot"]["text"] = payload["snapshot"]["text"].replace(
+            "CLÁUSULA PRIMEIRA", "O Plano de Trabalho integra o instrumento.\nCLÁUSULA PRIMEIRA"
+        )
+        acquisition = classify_cooperation_snapshot(
+            payload["snapshot"], "act", payload["collection"], processo=self.process_id,
+        )
+        normalized = build_normalized_record(payload, Path("act.json"))
+        self.assertEqual("plano_trabalho", acquisition["doc_class"])
+        self.assertEqual(DOC_CLASS_ACT_FINAL, normalized["doc_class"])
+        self.assertTrue(normalized["is_canonical_candidate"])
+
+    def test_ambiguous_opening_retains_the_existing_penalties(self) -> None:
+        payload = self._act_payload()
+        payload["snapshot"]["text"] = (
+            f"Processo nº {self.process_id}\n"
+            "O expediente menciona o acordo de cooperação técnica que entre si celebram as partes.\n"
+            + "Texto auxiliar. " * 30
+            + "O CENSIPAM poderá editar portaria e aprovar o plano de trabalho."
+        )
+        record = build_normalized_record(payload, Path("ambiguous.json"))
+        rules = {entry["rule"]: entry["points"] for entry in canonical_score_breakdown(payload, record)["contributions"]}
+        self.assertEqual(-180, rules["opening_penalty_portaria"])
+        self.assertEqual(-180, rules["opening_penalty_plano_de_trabalho"])
+        self.assertLess(record["canonical_score"], 0)
+
     def _gestao_record(self, labeled_text: str):
         payload = {
             "processo": "60090.000001/2026-00",
@@ -543,7 +653,7 @@ class ACTNormalizerTests(unittest.TestCase):
         record = build_normalized_record(payload, Path("acordo_cooperacao_tecnica_60090.000702_2025-10.json"))
         self.assertEqual(record["validation_status"], VALIDATION_STATUS_RELATED)
         self.assertEqual(record["publication_status"], PUBLICATION_STATUS_SILVER)
-        self.assertEqual(record["affinity_status"], "ambiguous")
+        self.assertEqual(record["affinity_status"], "probable_external_document")
         self.assertEqual(record["data_inicio_vigencia"], "2026-01-05")
         self.assertEqual(record["data_fim_vigencia"], "2031-01-04")
         self.assertIn("instituto nacional de pesquisas espaciais", record["orgao_convenente"].lower())

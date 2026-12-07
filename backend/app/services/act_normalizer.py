@@ -281,6 +281,11 @@ ACT_HEADER_MARKERS = (
     "acordo de cooperacao",
 )
 
+ACT_DECLARED_HEADING = re.compile(
+    r"^(acordo de cooperacao(?: tecnica)?)(?=$|[-/:(]|\s+(?:[-/:(]|\d|n[.°]|no\b|numero\b|que entre si celebram\b))"
+)
+ACT_LABEL_PREFIX = re.compile(r"^(?:(?:sei|anexo)\s*[-–—:]\s*|(?:\d+[.)-]|primeir[oa]|segund[oa]|terceir[oa])\s+)+")
+
 FINAL_REPORT_MARKERS = (
     "relatorio final",
     "relatorio de encerramento",
@@ -465,9 +470,57 @@ def _act_function_record(doc_class: str, reason: str) -> Dict[str, Any]:
     }
 
 
+def _act_declared_other_type(heading: str) -> Optional[Tuple[str, str]]:
+    heading = ACT_LABEL_PREFIX.sub("", heading)
+    for marker, classification in HEADER_REJECTION_MARKERS.items():
+        if re.match(rf"^{re.escape(marker)}\b", heading):
+            return classification
+    if re.match(r"^relatorio\b", heading):
+        return DOC_CLASS_RELATORIO, "cabecalho_relatorio"
+    if any(re.match(rf"^(?:assunto:\s*)?{marker}\b", heading) for marker in ADMINISTRATIVE_RELATED_MARKERS):
+        return DOC_CLASS_DOCUMENTO_ADMINISTRATIVO_RELACIONADO, "conteudo_administrativo_relacionado"
+    return None
+
+
+def _act_opening_identity(blobs: Dict[str, str]) -> Optional[Tuple[str, str]]:
+    """Identify an instrument by its own heading and clauses, or an explicit competing heading."""
+    if not re.search(r"\bclausula\s+(?:primeira|1a?)\b", blobs["normalized_text"]):
+        return None
+    if not any(marker in blobs["normalized_opening"] for marker in CONTRACTUAL_MARKERS):
+        return None
+
+    for label in (blobs["normalized_title"], blobs["normalized_selected"]):
+        other = _act_declared_other_type(label)
+        if other:
+            return other
+        if re.search(r"\bminuta\s*$", label):
+            return DOC_CLASS_MINUTA, "cabecalho_minuta"
+        # Tree labels can carry the document's function after the agreement number.
+        for suffix in re.split(r"\s+[-–—]\s+|[\[(]", label)[1:]:
+            other = _act_declared_other_type(suffix.strip())
+            if other:
+                return other
+
+    declared = None
+    for line in blobs["header"].splitlines():
+        heading = _normalize_text(line)
+        other = _act_declared_other_type(heading)
+        if other:
+            return other
+        match = ACT_DECLARED_HEADING.match(heading)
+        if match and declared is None:
+            reason = "cabecalho_act_tecnica_contratual" if match[1].endswith("tecnica") else "cabecalho_act_generico_contratual"
+            declared = DOC_CLASS_ACT_FINAL, reason
+        if declared and any(marker in heading for marker in CONTRACTUAL_MARKERS):
+            break
+    return declared
+
+
 def _classify_snapshot_core(
     snapshot: Dict[str, Any],
     collection_context: Optional[Dict[str, Any]] = None,
+    *,
+    review_act_identity: bool = False,
 ) -> Dict[str, Any]:
     blobs = _text_blobs(snapshot, collection_context)
     rejection_blob = " ".join(
@@ -496,6 +549,12 @@ def _classify_snapshot_core(
     if "e-mail" in title_or_selected_blob or "email" in title_or_selected_blob:
         return _classification_record(DOC_CLASS_EMAIL_OUTRO, "email_ou_mensagem")
 
+    email_hits = sum(marker in full_blob for marker in EMAIL_MARKERS)
+    if review_act_identity and email_hits < 3:
+        opening_identity = _act_opening_identity(blobs)
+        if opening_identity:
+            return _classification_record(*opening_identity)
+
     for marker, (doc_class, reason) in ADMINISTRATIVE_HEADER_MARKERS.items():
         if marker not in rejection_blob:
             continue
@@ -506,7 +565,6 @@ def _classify_snapshot_core(
     if re.search(r"\bmemo\b", rejection_blob):
         return _classification_record(DOC_CLASS_MEMORANDO, "cabecalho_memo")
 
-    email_hits = sum(1 for marker in EMAIL_MARKERS if marker in full_blob)
     if email_hits >= 3 or "e-mail" in rejection_blob or "email" in rejection_blob:
         return _classification_record(DOC_CLASS_EMAIL_OUTRO, "email_ou_mensagem")
 
@@ -633,9 +691,12 @@ def classify_cooperation_snapshot(
     requested_type: str,
     collection_context: Optional[Dict[str, Any]] = None,
     processo: str = "",
+    *,
+    review_act_identity: bool = False,
 ) -> Dict[str, Any]:
     requested = _clean_spaces(requested_type or "").lower()
-    base = _classify_snapshot_core(snapshot, collection_context)
+    review_act_identity = requested == "act" and review_act_identity
+    base = _classify_snapshot_core(snapshot, collection_context, review_act_identity=review_act_identity)
     accepted_doc_classes = _accepted_doc_classes_for_requested_type(requested)
     doc_class = str(base.get("doc_class", "") or "")
     classification_reason = str(base.get("classification_reason", "") or "")
@@ -665,6 +726,7 @@ def classify_cooperation_snapshot(
             snapshot,
             current_process=processo,
             collection=collection_context,
+            contextual_references=review_act_identity,
         )
         if not process_affinity.get("canonical_eligible", False):
             is_canonical = False
@@ -702,6 +764,7 @@ def classify_cooperation_snapshot(
                 snapshot,
                 current_process=processo,
                 collection=collection_context,
+                contextual_references=review_act_identity,
             )
         result["process_affinity"] = process_affinity
         result["affinity_reason_code"] = process_affinity.get("reason_code", "")
@@ -718,6 +781,7 @@ def classify_act_snapshot(
         requested_type="act",
         collection_context=collection_context,
         processo=processo,
+        review_act_identity=True,
     )
 
 
@@ -2021,59 +2085,74 @@ def _collect_validation_warnings(
     return "; ".join(warnings)
 
 
-def _canonical_score(payload: Dict[str, Any], normalized_record: Dict[str, Any]) -> int:
+def canonical_score_breakdown(payload: Dict[str, Any], normalized_record: Dict[str, Any]) -> Dict[str, Any]:
+    contributions = []
+
+    def add(rule: str, points: int, evidence: str = "") -> None:
+        contributions.append({"rule": rule, "points": points, "evidence": evidence})
+
     if normalized_record.get("doc_class") != DOC_CLASS_ACT_FINAL:
-        return -1000
+        add("doc_class_not_act_final", -1000, str(normalized_record.get("doc_class", "")))
+        return {"score": -1000, "contributions": contributions}
 
     snapshot = payload.get("snapshot", {}) or {}
     collection = payload.get("collection", {}) or {}
     blobs = _text_blobs(snapshot, collection)
     label_blob = " ".join(part for part in (blobs["normalized_title"], blobs["normalized_selected"]) if part)
     opening_blob = blobs["normalized_opening"]
+    valid_for_act = normalized_record.get("validation_status") == VALIDATION_STATUS_VALID
+    opening_identity = _act_opening_identity(blobs) if valid_for_act else None
+    declared_act = bool(opening_identity and opening_identity[0] == DOC_CLASS_ACT_FINAL)
 
-    score = 0
     if "acordo de cooperacao tecnica" in opening_blob:
-        score += 140
+        add("opening_act_tecnica", 140)
     elif "acordo de cooperacao" in opening_blob:
-        score += 100
+        add("opening_acordo_cooperacao", 100)
 
     if "acordo de cooperacao tecnica" in label_blob:
-        score += 60
+        add("label_act_tecnica", 60)
     elif "acordo de cooperacao" in label_blob:
-        score += 30
+        add("label_acordo_cooperacao", 30)
 
-    if any(marker in opening_blob for marker in CONTRACTUAL_MARKERS):
-        score += 60
+    contractual = next((marker for marker in CONTRACTUAL_MARKERS if marker in opening_blob), "")
+    if contractual:
+        add("opening_contractual_marker", 60, contractual)
     if "para os fins que especifica" in opening_blob:
-        score += 20
+        add("opening_fins_especifica", 20)
     if "assinado" in opening_blob or "assinado" in label_blob:
-        score += 10
+        add("opening_or_label_assinado", 10)
 
-    if normalized_record.get("numero_acordo"):
-        score += 20
-    if normalized_record.get("objeto"):
-        score += 10
-    if normalized_record.get("orgao_convenente"):
-        score += 10
+    for field, points in (("numero_acordo", 20), ("objeto", 10), ("orgao_convenente", 10)):
+        if normalized_record.get(field):
+            add(f"field_{field}", points)
 
-    if normalized_record.get("validation_status") != VALIDATION_STATUS_VALID:
-        score -= 500
+    if not valid_for_act:
+        add("validation_not_valid", -500)
     if not bool(normalized_record.get("has_internal_context")):
-        score -= 400
+        add("missing_internal_context", -400)
     if normalized_record.get("process_alignment_status") == "material_mismatch":
-        score -= 400
+        add("process_material_mismatch", -400)
     elif normalized_record.get("process_alignment_status") == "external_reference":
-        score -= 25
+        add("process_external_reference", -25)
 
     for marker in TREE_PENALTY_MARKERS:
         if marker in label_blob:
-            score -= 20 if marker == "anexo" else 80
+            add(f"label_penalty_{marker.strip().replace(' ', '_')}", -20 if marker == "anexo" else -80, marker)
     for marker in ("portaria", "publicacao", "reuniao", "plano de trabalho", "termo aditivo", "termo de adesao"):
-        if marker in opening_blob or marker in label_blob:
-            score -= 180
+        rule_marker = marker.replace(" ", "_")
+        if marker in label_blob or (marker in opening_blob and not declared_act):
+            add(f"opening_penalty_{rule_marker}", -180, marker)
+        elif marker in opening_blob:
+            add(f"opening_reference_{rule_marker}", 0, marker)
 
-    score += min(len(str(snapshot.get("text", "") or "")) // 5000, 10)
-    return score
+    richness = min(len(str(snapshot.get("text", "") or "")) // 5000, 10)
+    if richness:
+        add("text_length_tiebreak", richness)
+    return {"score": sum(item["points"] for item in contributions), "contributions": contributions}
+
+
+def _canonical_score(payload: Dict[str, Any], normalized_record: Dict[str, Any]) -> int:
+    return canonical_score_breakdown(payload, normalized_record)["score"]
 
 
 def _field_or_missing(
@@ -2429,6 +2508,8 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         requested_type,
         collection_context=collection,
         processo=processo,
+        # Acquisition uses the original assessment to control its search loop.
+        review_act_identity=True,
     )
 
     numero_acordo = ""

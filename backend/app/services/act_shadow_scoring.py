@@ -17,11 +17,12 @@ from app.services.act_normalizer import (
     VALIDATION_STATUS_VALID,
     _act_document_identity,
     build_normalized_record,
+    canonical_score_breakdown,
 )
 from app.services.normalization_contract import DocumentIdentity
 
 
-SHADOW_SCORING_VERSION = "act-shadow-v1"
+SHADOW_SCORING_VERSION = "act-shadow-v2"
 SHADOW_MINIMUM_MARGIN = 20
 SUMMARY_FILENAME = "act_shadow_comparison_latest.csv"
 DETAIL_FILENAME = "act_shadow_comparison_latest.json"
@@ -103,62 +104,6 @@ def _title(record: Dict[str, Any]) -> str:
     return str(collection.get("chosen_documento", "") or snapshot.get("title", "") or "")
 
 
-def _score_current_breakdown(record: Dict[str, Any]) -> Dict[str, Any]:
-    """Explain the existing score without participating in selection."""
-    payload = record.get("payload", {}) or {}
-    snapshot = payload.get("snapshot", {}) or {}
-    collection = payload.get("collection", {}) or {}
-    title = comparison_text(snapshot.get("title", ""))
-    selected = comparison_text(collection.get("chosen_documento", ""))
-    opening = comparison_text(str(snapshot.get("text", "") or "")[:4200])
-    label = " ".join(part for part in (title, selected) if part)
-    contributions: List[Dict[str, Any]] = []
-
-    def add(rule: str, points: int, evidence: str = "") -> None:
-        contributions.append({"rule": rule, "points": points, "evidence": evidence})
-
-    if record.get("doc_class") != DOC_CLASS_ACT_FINAL:
-        add("doc_class_not_act_final", -1000, str(record.get("doc_class", "")))
-    else:
-        if "acordo de cooperacao tecnica" in opening:
-            add("opening_act_tecnica", 140)
-        elif "acordo de cooperacao" in opening:
-            add("opening_acordo_cooperacao", 100)
-        if "acordo de cooperacao tecnica" in label:
-            add("label_act_tecnica", 60)
-        elif "acordo de cooperacao" in label:
-            add("label_acordo_cooperacao", 30)
-        contractual = next((m for m in ("que entre si celebram", "resolvem celebrar", "uniao, representada", "participe 1", "participes", "clausula primeira") if m in opening), "")
-        if contractual:
-            add("opening_contractual_marker", 60, contractual)
-        if "para os fins que especifica" in opening:
-            add("opening_fins_especifica", 20)
-        if "assinado" in opening or "assinado" in label:
-            add("opening_or_label_assinado", 10)
-        for field, points in (("numero_acordo", 20), ("objeto", 10), ("orgao_convenente", 10)):
-            if record.get(field):
-                add(f"field_{field}", points)
-        if record.get("validation_status") != VALIDATION_STATUS_VALID:
-            add("validation_not_valid", -500)
-        if not bool(record.get("has_internal_context")):
-            add("missing_internal_context", -400)
-        alignment = str(record.get("process_alignment_status", "") or "")
-        if alignment == "material_mismatch":
-            add("process_material_mismatch", -400)
-        elif alignment == "external_reference":
-            add("process_external_reference", -25)
-        for marker in ("anexo", "minuta", "publicacao", "extrato", "reuniao", "alterado", "plano de trabalho", " pt "):
-            if marker in label:
-                add(f"label_penalty_{marker.strip().replace(' ', '_')}", -20 if marker == "anexo" else -80, marker)
-        for marker in ("portaria", "publicacao", "reuniao", "plano de trabalho", "termo aditivo", "termo de adesao"):
-            if marker in opening or marker in label:
-                add(f"opening_penalty_{marker.replace(' ', '_')}", -180, marker)
-        richness = min(len(str(snapshot.get("text", "") or "")) // 5000, 10)
-        if richness:
-            add("text_length_tiebreak", richness)
-    return {"score": sum(item["points"] for item in contributions), "contributions": contributions}
-
-
 def score_shadow_candidate(record: Dict[str, Any], preview: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     preview = preview or {}
     payload = record.get("payload", {}) or {}
@@ -187,6 +132,8 @@ def score_shadow_candidate(record: Dict[str, Any], preview: Optional[Dict[str, s
     )
     if doc_class != DOC_CLASS_ACT_FINAL:
         gates.append(f"doc_class_ineligible:{doc_class or 'unknown'}")
+    elif record.get("validation_status") != VALIDATION_STATUS_VALID:
+        gates.append("validation_not_valid")
     if report:
         gates.append("report_or_finalization_document")
     if forbidden_title:
@@ -322,11 +269,9 @@ def _load_candidates(output_dir: Path) -> List[Dict[str, Any]]:
         except Exception:
             rebuilt = dict(row)
         persisted_score = row.get("canonical_score", "")
-        # Rebuild content-derived fields with the current parser, but retain the
-        # publication decision that was actually persisted by the current run.
+        # Keep the original publication decision for comparison with the rebuilt candidate.
         for field in (
-            "publication_status", "normalization_status", "validation_status",
-            "discard_reason", "canon_rejection_reason", "candidate_json_path", "json_path",
+            "publication_status", "candidate_json_path", "json_path",
         ):
             if field in row:
                 rebuilt[field] = row[field]
@@ -395,7 +340,7 @@ def export_shadow_report(output_dir: Path, logger: Any = None) -> Dict[str, Any]
     candidates = _load_candidates(output_dir)
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for record in candidates:
-        record["current_breakdown"] = _score_current_breakdown(record)
+        record["current_breakdown"] = canonical_score_breakdown(record["payload"], record)
         record["shadow_score"] = score_shadow_candidate(record, previews.get(str(record.get("processo", "")), {}))
         grouped.setdefault(str(record.get("processo", "")), []).append(record)
 

@@ -5,6 +5,8 @@ import json
 import shutil
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.services.act_shadow_scoring import (
     SHADOW_SCORING_VERSION,
@@ -94,7 +96,9 @@ class ACTShadowScoringTests(unittest.TestCase):
                 [{"interno_descricao": "PARCERIAS VIGENTES", "seq": "12", "processo": processo, "parceiro": "SEMA - ACRE", "vigencia": "60 meses", "numero_act": "04/2020", "objeto": "Cooperação"}],
             )
             self._write_csv(output_dir / "act_status_execucao_latest.csv", [{"processo": processo, "found": "True"}])
-            export_normalized_csv(output_dir)
+            settings = SimpleNamespace(act_canonical_minimum_score=1000, v2_dual_write=False)
+            with patch("app.services.act_normalizer.get_settings", return_value=settings):
+                export_normalized_csv(output_dir)
             gold = output_dir / "acordo_cooperacao_tecnica_60093.000015_2020-60.json"
             self.assertFalse(gold.exists())
             result = export_shadow_report(output_dir)
@@ -108,6 +112,13 @@ class ACTShadowScoringTests(unittest.TestCase):
             self.assertIsNone(report["candidate_id"])
             attachment = next(item for item in detail["candidates"] if item["candidate_id"] == "1139528")
             self.assertEqual(attachment["canonical_key"], "attachment:1139528")
+            self.assertIn("validation_not_valid", attachment["shadow_score_breakdown"]["gates"])
+            current = next(item for item in detail["candidates"] if item["document_id"] == "2208807")
+            self.assertEqual(int(current["persisted_current_score"]), current["current_score_breakdown"]["score"])
+            self.assertIn(
+                ("opening_reference_plano_de_trabalho", 0),
+                [(entry["rule"], entry["points"]) for entry in current["current_score_breakdown"]["contributions"]],
+            )
             self.assertFalse(report["shadow_score_breakdown"]["eligible"])
             self.assertFalse(gold.exists())
             self.assertTrue(result["metrics"]["gold_immutable"])
