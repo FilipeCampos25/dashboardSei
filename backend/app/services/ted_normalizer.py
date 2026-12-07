@@ -34,7 +34,12 @@ from app.services.semantic_states import (
     PublicationState,
     SemanticState,
 )
-from app.services.ted_classifier import TED_FUNCTION_INSTRUMENT, classify_ted_snapshot
+from app.services.ted_classifier import (
+    TED_FUNCTION_INSTRUMENT,
+    TED_REASON_CONFLICTING_HEADINGS,
+    TedClassification,
+    classify_ted_snapshot,
+)
 from app.services.ted_field_policy import apply_ted_field_policy
 from app.services.ted_field_consolidation import consolidate_ted_fields
 
@@ -1091,12 +1096,22 @@ def _ted_field_state(diagnostic: Dict[str, Any]) -> FieldState:
     return FieldState.NOT_EVALUATED
 
 
+def _classify_ted_payload(payload: Dict[str, Any]) -> TedClassification:
+    snapshot = payload.get("snapshot")
+    collection = payload.get("collection")
+    return classify_ted_snapshot(
+        snapshot if isinstance(snapshot, dict) else {},
+        chosen_documento=collection.get("chosen_documento", "") if isinstance(collection, dict) else "",
+    )
+
+
 def build_ted_v2_record(
     record: Dict[str, Any],
     payload: Dict[str, Any],
     diagnostics: Sequence[Dict[str, Any]],
     *,
     source_path: str | Path | None = None,
+    classification: TedClassification | None = None,
 ) -> Dict[str, Any]:
     """Adapt existing TED field diagnostics without changing legacy resolution."""
 
@@ -1104,7 +1119,7 @@ def build_ted_v2_record(
     snapshot = payload.get("snapshot", {}) if isinstance(payload.get("snapshot", {}), dict) else {}
     collection = payload.get("collection", {}) if isinstance(payload.get("collection", {}), dict) else {}
     text = str(snapshot.get("text", "") or "")
-    ted_classification = classify_ted_snapshot(snapshot)
+    ted_classification = classification or _classify_ted_payload(payload)
     policy_results = apply_ted_field_policy(ted_classification.resolved_function, list(diagnostics))
     field_results: List[FieldResult] = []
     for diagnostic in diagnostics:
@@ -1335,7 +1350,7 @@ def export_normalized_csv(
     settings = get_settings()
     rows: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []
-    v2_inputs: List[tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Path]] = []
+    v2_inputs: List[tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Path, TedClassification]] = []
 
     if records is None:
         source_records = []
@@ -1354,17 +1369,35 @@ def export_normalized_csv(
         if not payload:
             continue
         row, field_diagnostics = build_normalized_record(payload, json_path)
+        tracking_identity = DocumentIdentity.from_dict({
+            **record, "process_id": record.get("process_id") or record.get("processo"),
+        }).canonical_identity
+        snapshot_identity = _ted_document_identity(row, payload).canonical_identity
+        if tracking_identity and snapshot_identity and tracking_identity != snapshot_identity:
+            # An old status row can point to a path later reused for another snapshot.
+            if logger is not None:
+                logger.warning(
+                    "TED: identidade do status %s diverge do snapshot %s; linha ignorada.",
+                    tracking_identity, snapshot_identity,
+                )
+            continue
         if not row.get("validation_status"):
             row["validation_status"] = _clean_spaces(record.get("validation_status", ""))
-        if not row.get("publication_status"):
-            row["publication_status"] = _clean_spaces(record.get("publication_status", ""))
+        classification = _classify_ted_payload(payload)
+        legacy_status = _clean_spaces(record.get("publication_status", "")) or row["publication_status"]
         if record.get("publication_status") == PUBLICATION_STATUS_GOLD:
-            rows.append(row)
             diagnostics.extend(field_diagnostics)
+            if (
+                classification.function == DocumentFunctionState.RELATED.value
+                or classification.reason == TED_REASON_CONFLICTING_HEADINGS
+            ):
+                legacy_status = PUBLICATION_STATUS_SILVER
+            else:
+                rows.append(row)
         if settings.v2_dual_write:
             v2_row = dict(row)
-            v2_row["publication_status"] = _clean_spaces(record.get("publication_status", "")) or row["publication_status"]
-            v2_inputs.append((v2_row, payload, field_diagnostics, json_path))
+            v2_row["publication_status"] = legacy_status
+            v2_inputs.append((v2_row, payload, field_diagnostics, json_path, classification))
 
     csv_path = output_dir / "ted_normalizado_latest.csv"
     diagnostics_path = output_dir / "ted_field_diagnostics_latest.csv"
@@ -1373,8 +1406,12 @@ def export_normalized_csv(
     v2_path = None
     if settings.v2_dual_write:
         v2_records = [
-            build_ted_v2_record(row, payload, field_diagnostics, source_path=json_path.relative_to(output_dir.resolve()).as_posix())
-            for row, payload, field_diagnostics, json_path in v2_inputs
+            build_ted_v2_record(
+                row, payload, field_diagnostics,
+                source_path=json_path.relative_to(output_dir.resolve()).as_posix(),
+                classification=classification,
+            )
+            for row, payload, field_diagnostics, json_path, classification in v2_inputs
         ]
         v2_records = apply_ted_canonical_selection(
             v2_records,

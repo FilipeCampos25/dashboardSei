@@ -1,4 +1,4 @@
-"""Pure, evidence-led TED document-function classification for V2 shadow data."""
+"""Classify the function of a captured TED-family document."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from app.documents.common import maybe_fix_mojibake
 from app.services.semantic_states import ClassificationState, DocumentFunctionState
 
 
@@ -16,7 +17,31 @@ TED_FUNCTION_WORK_PLAN = "ted.work_plan"
 TED_FUNCTION_MEETING_MINUTES = "ted.meeting_minutes"
 TED_FUNCTION_AMENDMENT = "ted.amendment"
 TED_FUNCTION_EXTRACT = "ted.extract"
+TED_FUNCTION_DRAFT = "ted.draft"
 TED_FUNCTION_RELATED = "ted.related"
+TED_REASON_CONFLICTING_HEADINGS = "ted.content.conflicting_headings"
+
+_TED_NAME = "termo de execucao descentralizada"
+_TED_REFERENCE = re.compile(rf"\b(?:ted|{_TED_NAME})\b")
+_INSTRUMENT_HEADING = re.compile(
+    rf"^(?:ted\s*[-–—]\s*)?{_TED_NAME}(?=$|\s*[:.(]|\s+(?:n[.°ºo]|numero\b|\d))"
+    r"|^ted\s+(?:n[.°ºo]\s*)?\d+\s*/\s*\d{4}\b"
+)
+_DRAFT_SUFFIX = re.compile(r"(?:\(\s*minuta\s*\)|\[\s*minuta\s*\]|\s+[-–—]\s+minuta)\s*[.:]?$")
+_RELATED_HEADINGS = (
+    (TED_FUNCTION_DRAFT, r"minuta\b"),
+    (TED_FUNCTION_EXTRACT, r"extrato\b"),
+    (TED_FUNCTION_MEETING_MINUTES, r"ata(?: de reuniao| (?=termo\b|ted\b))\b|reuniao de trabalho\b"),
+    (TED_FUNCTION_AMENDMENT, r"(?:(?:primeir[oa]|segund[oa]|terceir[oa]|\d+[.º°o]?)\s+|proposta de\s+)?(?:termo aditivo|aditivo ao)\b"),
+    (TED_FUNCTION_WORK_PLAN, r"plano de trabalho(?=$|\s*[-–—:.(]|\s+(?:do\b|para\b|n[.°ºo]|\d))"),
+    (TED_FUNCTION_RELATED, r"(?:oficio|relatorio|memorando|despacho|nota tecnica|informacao tecnica|portaria|e-mail)\b"),
+)
+_SECTION_START = re.compile(r"^(?:\d{1,2}\s*[.\-–—]\s*\D|clausula\s+(?:primeira|\d)|(?:do )?objeto\s*[:.])")
+_INSTRUMENT_STRUCTURE = re.compile(
+    r"(?:^|[.\n])\s*(?:\d{1,2}\s*[.\-–—]\s*)?"
+    r"(?:objeto(?:\s*[:.]| do termo\b)|(?:dados cadastrais da )?unidade descentralizad(?:ora|a)\b|"
+    r"clausula\s+(?:primeira|\d)|valor global\s*:|obrigacoes\b)"
+)
 
 
 @dataclass(frozen=True)
@@ -32,22 +57,21 @@ class TedClassification:
 
 
 def _normalized(value: Any) -> str:
-    text = " ".join(str(value or "").replace("\r", "\n").split())
+    text = " ".join(maybe_fix_mojibake(str(value or "")).split())
     normalized = unicodedata.normalize("NFKD", text)
     return "".join(char for char in normalized if not unicodedata.combining(char)).lower()
 
 
-def _table_text(snapshot: Mapping[str, Any]) -> str:
-    fragments: list[str] = []
+def _table_cells(snapshot: Mapping[str, Any]) -> list[list[str]]:
+    rows = []
     for table in snapshot.get("tables", []) or []:
         if not isinstance(table, Mapping):
             continue
         for row in table.get("rows", []) or []:
-            if isinstance(row, list):
-                fragments.extend(str(cell or "") for cell in row)
-            else:
-                fragments.append(str(row or ""))
-    return " ".join(fragments)
+            cells = [_normalized(cell) for cell in (row if isinstance(row, list) else [row])]
+            if any(cells):
+                rows.append(cells)
+    return rows
 
 
 def _result(*, classification: ClassificationState, function: DocumentFunctionState, resolved_function: str | None, reason: str, evidence_source: str) -> TedClassification:
@@ -61,26 +85,33 @@ def _result(*, classification: ClassificationState, function: DocumentFunctionSt
     )
 
 
-def _evidence_source(marker: str, *, text: str, tables: str) -> str:
-    return "snapshot.text" if marker in text else "snapshot.tables" if marker in tables else "none"
+def _heading_function(heading: str) -> str | None:
+    heading = re.sub(r"^(?:anexo|outros)\s*(?:[-–—:]\s*|\s+)", "", heading)
+    for function, pattern in _RELATED_HEADINGS:
+        if re.match(pattern, heading):
+            return function
+    if _INSTRUMENT_HEADING.match(heading):
+        if _DRAFT_SUFFIX.search(heading):
+            return TED_FUNCTION_DRAFT
+        return TED_FUNCTION_INSTRUMENT
+    return None
 
 
-def classify_ted_snapshot(snapshot: Mapping[str, Any]) -> TedClassification:
-    """Classify a TED candidate from document evidence without publication effects.
+def _label_conflicts(label: str) -> bool:
+    labels = [label, *re.split(r"\s+[-–—]\s+|[\[(]", label)[1:]]
+    return any(_heading_function(part.strip()) not in {None, TED_FUNCTION_INSTRUMENT} for part in labels)
 
-    Document text and extracted tables are decisive. A tree label/title is only
-    sufficient to retain an unconfirmed candidate; it cannot confirm an
-    instrument or override a specific document function.
-    """
 
+def classify_ted_snapshot(snapshot: Mapping[str, Any], *, chosen_documento: str = "") -> TedClassification:
+    """Use the document heading and structure, with tree labels as secondary evidence."""
     title = _normalized(snapshot.get("title", ""))
-    text = _normalized(snapshot.get("text", ""))
-    tables = _normalized(_table_text(snapshot))
-    content = " ".join(part for part in (text, tables) if part)
-    has_ted_reference = bool(re.search(r"\bted\b", content)) or "termo de execucao descentralizada" in content
+    raw_text = maybe_fix_mojibake(str(snapshot.get("text", "") or ""))
+    lines = [_normalized(line) for line in raw_text.splitlines() if line.strip()]
+    table_rows = _table_cells(snapshot)
+    content = "\n".join([*lines, *(cell for row in table_rows for cell in row)])
 
     if not content:
-        if re.search(r"\bted\b", title) or "termo de execucao descentralizada" in title:
+        if _TED_REFERENCE.search(title):
             return _result(
                 classification=ClassificationState.CANDIDATE,
                 function=DocumentFunctionState.NOT_EVALUATED,
@@ -96,47 +127,66 @@ def classify_ted_snapshot(snapshot: Mapping[str, Any]) -> TedClassification:
             evidence_source="none",
         )
 
-    # Markers that identify the document itself precede markers commonly
-    # mentioned inside it. For example, an amendment may alter a work plan.
-    specific_functions = (
-        (TED_FUNCTION_EXTRACT, "ted.content.extract", ("extrato",)),
-        (TED_FUNCTION_MEETING_MINUTES, "ted.content.meeting_minutes", ("ata de reuniao", "reuniao de trabalho")),
-        (TED_FUNCTION_AMENDMENT, "ted.content.amendment", ("termo aditivo", "aditivo ao")),
-        (TED_FUNCTION_WORK_PLAN, "ted.content.work_plan", ("plano de trabalho",)),
-    )
-    for resolved_function, reason, markers in specific_functions:
-        matched_marker = next((marker for marker in markers if marker in content), None)
-        if matched_marker is not None:
-            return _result(
-                classification=ClassificationState.RELATED,
-                function=DocumentFunctionState.RELATED,
-                resolved_function=resolved_function,
-                reason=reason,
-                evidence_source=_evidence_source(matched_marker, text=text, tables=tables),
-            )
+    # The first structural section closes the heading. References in the body
+    # (including headings for incorporated plans) do not redefine the document.
+    headings = []
+    for raw_line in raw_text[:1400].splitlines():
+        line = _normalized(raw_line)
+        if _SECTION_START.match(line):
+            break
+        function = _heading_function(line)
+        if function:
+            headings.append(function)
+        elif line and headings:
+            break
+    evidence_source = "snapshot.text"
+    if not headings and table_rows:
+        headings = [function for cell in table_rows[0] if (function := _heading_function(cell))]
+        evidence_source = "snapshot.tables"
 
-    related_markers = ("oficio", "relatorio", "memorando", "despacho", "nota tecnica", "informacao tecnica")
-    related_marker = next((marker for marker in related_markers if marker in content), None)
-    if related_marker is not None:
+    declared = headings[0] if headings else None
+    if declared and declared != TED_FUNCTION_INSTRUMENT:
         return _result(
             classification=ClassificationState.RELATED,
             function=DocumentFunctionState.RELATED,
-            resolved_function=TED_FUNCTION_RELATED,
-            reason="ted.content.related_document",
-            evidence_source=_evidence_source(related_marker, text=text, tables=tables),
+            resolved_function=declared,
+            reason="ted.content.related_document" if declared == TED_FUNCTION_RELATED else f"ted.content.{declared.removeprefix('ted.')}",
+            evidence_source=evidence_source,
         )
 
-    instrument_markers = ("objeto", "unidade descentralizadora", "unidade descentralizada", "participes", "clausula", "valor global")
-    if "termo de execucao descentralizada" in content and any(marker in content for marker in instrument_markers):
+    if declared == TED_FUNCTION_INSTRUMENT:
+        conflicts = [
+            source for source, conflict in (
+                (evidence_source, any(function != declared for function in headings)),
+                ("snapshot.title", _label_conflicts(title)),
+                ("collection.chosen_documento", _label_conflicts(_normalized(chosen_documento))),
+            ) if conflict
+        ]
+        if conflicts:
+            return _result(
+                classification=ClassificationState.AMBIGUOUS,
+                function=DocumentFunctionState.AMBIGUOUS,
+                resolved_function=None,
+                reason=TED_REASON_CONFLICTING_HEADINGS,
+                evidence_source=conflicts[0],
+            )
+        if _INSTRUMENT_STRUCTURE.search(content):
+            return _result(
+                classification=ClassificationState.CONFIRMED,
+                function=DocumentFunctionState.INSTRUMENT,
+                resolved_function=TED_FUNCTION_INSTRUMENT,
+                reason="ted.content.instrument",
+                evidence_source=evidence_source,
+            )
         return _result(
-            classification=ClassificationState.CONFIRMED,
-            function=DocumentFunctionState.INSTRUMENT,
-            resolved_function=TED_FUNCTION_INSTRUMENT,
-            reason="ted.content.instrument",
-            evidence_source="snapshot.text" if "termo de execucao descentralizada" in text else "snapshot.tables",
+            classification=ClassificationState.AMBIGUOUS,
+            function=DocumentFunctionState.AMBIGUOUS,
+            resolved_function=None,
+            reason="ted.content.insufficient_instrument_structure",
+            evidence_source=evidence_source,
         )
 
-    if has_ted_reference:
+    if _TED_REFERENCE.search(content):
         return _result(
             classification=ClassificationState.AMBIGUOUS,
             function=DocumentFunctionState.AMBIGUOUS,

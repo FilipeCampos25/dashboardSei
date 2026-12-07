@@ -4,6 +4,7 @@ import json
 import copy
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,11 +13,87 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app.services.pipeline_states import AccessState, DiscoveryState, ExtractionState, OpeningState
-from app.services.ted_normalizer import apply_ted_canonical_selection, export_normalized_csv
+from app.services.ted_normalizer import (
+    apply_ted_canonical_selection, build_normalized_record, build_ted_v2_record, export_normalized_csv,
+)
 from app.config import Settings
 
 
 class TEDCanonicalSelectionCharacterizationTests(unittest.TestCase):
+    def test_legacy_export_filters_work_plan_and_keeps_its_evidence(self) -> None:
+        payload = self._instrument_payload("plan")
+        payload["snapshot"]["text"] = (
+            "PLANO DE TRABALHO DO TERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nOBJETO: cooperação."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            source = output_dir / "plan.json"
+            source.write_text(json.dumps(payload), encoding="utf-8")
+            records = [{"publication_status": "published_gold", "json_path": "plan.json"}]
+            for dual_write in (False, True):
+                with self.subTest(dual_write=dual_write), patch(
+                    "app.services.ted_normalizer.get_settings",
+                    return_value=SimpleNamespace(v2_dual_write=dual_write),
+                ):
+                    result = export_normalized_csv(output_dir, records=records)
+                    self.assertEqual(0, result["records"])
+                    self.assertIn("cooper", result["diagnostics_path"].read_text(encoding="utf-8-sig"))
+            sidecar = json.loads(result["v2_path"].read_text(encoding="utf-8"))
+            candidate = sidecar["records"][0]
+            self.assertEqual("ted.work_plan", candidate["semantic_state"]["resolved_function"])
+            self.assertEqual("retained_silver", candidate["legacy_publication_status"])
+            self.assertEqual("plan.json", candidate["legacy_json_name"])
+            self.assertFalse(candidate["ted_canonical_candidate"]["eligible"])
+            self.assertEqual(payload, json.loads(source.read_text(encoding="utf-8")))
+
+    def test_reused_snapshot_path_does_not_replace_the_tracking_identity(self) -> None:
+        payload = self._instrument_payload("instrument")
+        payload["collection"]["candidate_id"] = None
+        process = payload["processo"]
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            source = output_dir / "shared.json"
+            source.write_text(json.dumps(payload), encoding="utf-8")
+            records = [
+                {"processo": process, "document_id": "document-ata", "publication_status": "retained_silver", "json_path": "shared.json"},
+                {"processo": process, "document_id": "document-instrument", "publication_status": "published_gold", "json_path": "shared.json"},
+            ]
+            original_records = copy.deepcopy(records)
+            with patch(
+                "app.services.ted_normalizer.get_settings",
+                return_value=SimpleNamespace(v2_dual_write=True),
+            ):
+                result = export_normalized_csv(output_dir, records=records)
+            sidecar = json.loads(result["v2_path"].read_text(encoding="utf-8"))
+            self.assertEqual(1, result["records"])
+            self.assertEqual(1, len(sidecar["records"]))
+            winner = sidecar["records"][0]
+            self.assertEqual("document-instrument", winner["canonical_decision"]["winner_identity"]["document_id"])
+            self.assertIsNone(winner["canonical_decision"]["winner_candidate_id"])
+            self.assertEqual("shared.json", winner["legacy_json_name"])
+            self.assertEqual(original_records, records)
+            self.assertEqual(payload, json.loads(source.read_text(encoding="utf-8")))
+
+    def test_instrument_below_quality_floor_is_distinct_from_semantic_rejection(self) -> None:
+        payload = self._instrument_payload("test")
+        candidates = []
+        for text in (
+            "TERMO DE EXECUÇÃO DESCENTRALIZADA\nCLÁUSULA PRIMEIRA — DAS OBRIGAÇÕES\nExecutar a atividade.",
+            "Ofício que encaminha o Termo de Execução Descentralizada para avaliação.",
+        ):
+            payload["snapshot"].update(title="Documento", text=text)
+            row, diagnostics = build_normalized_record(payload, "synthetic.json")
+            candidates.append(build_ted_v2_record(row, payload, diagnostics))
+
+        instrument, reference = apply_ted_canonical_selection(candidates)
+
+        self.assertEqual("ted.instrument", instrument["semantic_state"]["resolved_function"])
+        self.assertEqual({"eligible": True, "score": 1.0}, instrument["ted_canonical_candidate"])
+        self.assertEqual("canonical.unresolved.below_threshold", instrument["canonical_decision"]["reason"])
+        self.assertEqual("BLOCKED", instrument["document_gold_decision"]["semantic_state"]["publication"])
+        self.assertFalse(reference["ted_canonical_candidate"]["eligible"])
+        self.assertIn("document_gold.ineligible.function", reference["document_gold_decision"]["reason_codes"])
+
     def test_equal_eligible_candidates_abstain_instead_of_remaining_multiple_gold(self) -> None:
         output_dir = Path(__file__).resolve().parent / "_tmp_ted_canonical_characterization"
         output_dir.mkdir(parents=True, exist_ok=True)

@@ -45,6 +45,24 @@ class TedTaxonomyTests(unittest.TestCase):
         self.assertIsNone(result.resolved_function)
         self.assertEqual("ted.content.insufficient_instrument_evidence", result.reason)
 
+    def test_declared_instrument_without_structure_remains_unconfirmed(self) -> None:
+        result = classify_ted_snapshot({
+            "text": "TERMO DE EXECUÇÃO DESCENTRALIZADA Nº\nForam tratadas obrigações, vigência e assinatura.",
+        })
+
+        self.assertEqual("AMBIGUOUS", result.classification)
+        self.assertEqual("ted.content.insufficient_instrument_structure", result.reason)
+
+    def test_tree_label_conflict_is_distinct_from_a_draft_heading(self) -> None:
+        text = "TERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nOBJETO: cooperação."
+        conflict = classify_ted_snapshot({"text": text}, chosen_documento="Anexo - Extrato do TED nº 01/2026")
+        draft = classify_ted_snapshot({"text": text.replace("\n", " (MINUTA)\n")})
+
+        self.assertEqual("AMBIGUOUS", conflict.function)
+        self.assertEqual("ted.content.conflicting_headings", conflict.reason)
+        self.assertEqual("collection.chosen_documento", conflict.evidence_source)
+        self.assertEqual("ted.draft", draft.resolved_function)
+
     def test_empty_snapshot_abstains(self) -> None:
         result = classify_ted_snapshot({"title": "", "text": "", "tables": []})
 

@@ -15,7 +15,11 @@
       {"id": "meeting_minutes", "title": "TED 01/2026", "text": "ATA DE REUNIAO sobre o Termo de Execucao Descentralizada TED 01/2026.", "expected_function": "ted.meeting_minutes"},
       {"id": "amendment", "title": "TED 01/2026", "text": "PRIMEIRO TERMO ADITIVO ao PLANO DE TRABALHO do Termo de Execucao Descentralizada TED 01/2026.", "expected_function": "ted.amendment"},
       {"id": "extract", "title": "Extrato TED", "text": "EXTRATO do Termo de Execucao Descentralizada TED 01/2026.", "expected_function": "ted.extract"},
-      {"id": "related", "title": "TED 01/2026", "text": "OFICIO que encaminha relatorio referente ao TED 01/2026.", "expected_function": "ted.related"}
+      {"id": "related", "title": "TED 01/2026", "text": "OFICIO que encaminha relatorio referente ao TED 01/2026.", "expected_function": "ted.related"},
+      {"id": "instrument_references_related_documents", "title": "TED 01/2026", "text": "ÓRGÃO A\nTERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nPlano de Trabalho integra o instrumento.\n3. OBJETO DO TERMO\nExecutar o Plano de Trabalho aprovado.\n4. OBRIGAÇÕES\nA unidade publica extrato e pode celebrar termo aditivo. Encaminha relatório por ofício.\nDocumento assinado eletronicamente.", "expected_function": "ted.instrument"},
+      {"id": "draft_with_instrument_copy", "title": "TED 01/2026", "text": "MINUTA\nTERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nCLÁUSULA PRIMEIRA — DO OBJETO\nObjeto: entrega prevista.", "expected_function": "ted.draft"},
+      {"id": "conflicting_tree_label", "title": "Extrato do TED 01/2026", "text": "TERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nCLÁUSULA PRIMEIRA — DO OBJETO\nObjeto: entrega prevista.", "expected_function": null},
+      {"id": "reference_with_business_words", "title": "Documento sintético", "text": "A equipe analisou o Termo de Execução Descentralizada, seu objeto e o valor global registrado.", "expected_function": null}
     ]
   }
 }
