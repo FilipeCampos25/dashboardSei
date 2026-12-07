@@ -33,6 +33,21 @@ class ExtractionState(str, Enum):
     EXTRACTION_FAILED = "EXTRACTION_FAILED"
 
 
+ACQUISITION_DIAGNOSTIC_STAGES = {
+    "IFRAME_UNAVAILABLE": "access",
+    "ACCESS_RESTRICTED": "access",
+    "TIMEOUT": "opening",
+    "EMPTY_CONTENT": "extraction",
+    "EXTRACTION_FAILED": "extraction",
+    "SEARCH_PAGE": "extraction",
+    "NAVIGATION_PAGE": "extraction",
+    "LOADING_PLACEHOLDER": "extraction",
+    "ATTACHMENT_READ_FAILED": "extraction",
+    "ATTACHMENT_TEXT_UNAVAILABLE": "extraction",
+    "UNSUPPORTED_ATTACHMENT_FORMAT": "extraction",
+}
+
+
 _SUCCESSFUL_EXTRACTION_STATES = {
     ExtractionState.EXTRACTED,
     ExtractionState.CONTENT_PARTIAL,

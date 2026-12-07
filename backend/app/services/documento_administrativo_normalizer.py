@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from app.services.artifact_references import resolve_artifact
 from app.config import get_settings
-from app.documents.common import identity_from_source_url
+from app.documents.common import identity_from_source_url, snapshot_content_issue
 from app.output import csv_writer
 from app.services.act_normalizer import (
     DOC_CLASS_MEMORANDO,
@@ -770,6 +770,13 @@ def export_normalized_csv(output_dir: Path, records: List[Dict[str, Any]], logge
         json_path = resolve_artifact(str(record.get("json_path", "")), output_dir)
         payload = _read_json(json_path)
         if not payload:
+            continue
+        snapshot = payload.get("snapshot")
+        if isinstance(snapshot, dict) and snapshot_content_issue(snapshot) in {
+            "SEARCH_PAGE", "NAVIGATION_PAGE", "LOADING_PLACEHOLDER",
+        }:
+            if logger is not None:
+                logger.warning("Snapshot administrativo excluido da publicacao por conter interface: %s", json_path.name)
             continue
         normalized = build_normalized_record(payload, json_path, fallback_record=record)
         normalized_rows.append(normalized)

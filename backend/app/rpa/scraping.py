@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from uuid import uuid4
 
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
@@ -32,6 +33,8 @@ from app.documents.common import (
     acquisition_state_payload,
     identity_from_source_url,
     sanitize_snapshot,
+    save_snapshot_json,
+    snapshot_content_issue,
 )
 from app.documents.document_utils import should_skip_candidate
 from app.services.candidate_inventory import describe_candidate_relation, prioritize_candidates
@@ -378,6 +381,7 @@ class SEIScraper:
         for document_type in self._get_document_types_for_outputs():
             document_type.handler.reset_run()
             cleanup_patterns.update(document_type.cleanup_patterns)
+            cleanup_patterns.add(f"rejected_snapshot_{document_type.key}_*.json")
         removed = 0
         for pattern in sorted(cleanup_patterns):
             for path in output_dir.glob(pattern):
@@ -2066,6 +2070,21 @@ class SEIScraper:
         document_type: DocumentTypeSpec,
         collection_context: Dict[str, Any],
     ) -> None:
+        failure = getattr(self, "_last_search_extraction_failure", None)
+        self._last_search_extraction_failure = None
+        if (
+            failure and failure[:2] == (processo, document_type.key)
+            and str(collection_context.get("selection_reason") or "").startswith(
+                ("not_found_after_", "no_canonical_candidate_after_")
+            )
+        ):
+            collection_context = {
+                **collection_context,
+                **failure[2],
+                "validation_status": "extraction_failure",
+                "selection_reason": "search_exhausted_after_extraction_failure",
+                "selection_detail": "busca encerrada sem candidato valido apos falha de extracao",
+            }
         recorder = getattr(document_type.handler, "record_search_outcome", None)
         if callable(recorder):
             recorder(
@@ -2669,6 +2688,7 @@ class SEIScraper:
         processo: str,
         document_type: DocumentTypeSpec,
     ) -> bool:
+        self._last_search_extraction_failure = None
         collection_context = self._build_collection_context(
             found=False,
             found_in="tree",
@@ -2725,12 +2745,15 @@ class SEIScraper:
                 exc,
             )
             return False
+        finally:
+            self._last_search_extraction_failure = None
 
     def _buscar_e_abrir_documento_mais_recente(
         self,
         processo: str,
         document_type: DocumentTypeSpec,
     ) -> bool:
+        self._last_search_extraction_failure = None
         if document_type.key == "ted":
             self.logger.info("Processo %s: TED seguirá busca via Selenium/SEI.", processo)
         collection_context = self._build_collection_context(found=False, found_in="filter")
@@ -3119,6 +3142,8 @@ class SEIScraper:
                 exc,
             )
             return False
+        finally:
+            self._last_search_extraction_failure = None
 
     @staticmethod
     def _warn_legacy_pt_wrapper(name: str, replacement: str) -> None:
@@ -4482,18 +4507,11 @@ class SEIScraper:
         snapshot: Dict[str, Any],
         collection_context: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-        blob = self._snapshot_text_blob(snapshot, collection_context)
-        if not blob:
-            return (False, "snapshot_vazio", None)
+        issue = snapshot_content_issue(snapshot)
+        if issue:
+            return (False, issue, None)
 
-        invalid_search_markers = (
-            "PESQUISAR NO PROCESSO",
-            "TIPOS DE DOCUMENTOS DISPONIVEIS NESTE PROCESSO",
-            "VER CRITERIOS DE PESQUISA",
-            "PROCESSO NAO POSSUI ANDAMENTOS ABERTOS",
-        )
-        if any(marker in blob for marker in invalid_search_markers):
-            return (False, "pagina_de_pesquisa", None)
+        blob = self._snapshot_text_blob(snapshot, collection_context)
 
         if document_type.key in {"act", "memorando", "ted"}:
             analysis = classify_cooperation_snapshot(snapshot, document_type.key, collection_context, processo=processo)
@@ -4506,6 +4524,42 @@ class SEIScraper:
             return (True, str(analysis.get("doc_class", "") or "ok"), analysis)
 
         return (True, "ok", None)
+
+    def _record_snapshot_failure(
+        self,
+        processo: str,
+        protocolo_documento: str,
+        document_type: DocumentTypeSpec,
+        collection_context: Dict[str, Any],
+        snapshot: Dict[str, Any],
+    ) -> None:
+        if not collection_context.get("captured_at"):
+            collection_context["captured_at"] = datetime.now().isoformat(timespec="seconds")
+        if snapshot.get("text") or snapshot.get("tables"):
+            path = save_snapshot_json(
+                spec=document_type,
+                processo=processo,
+                protocolo_documento=protocolo_documento,
+                snapshot=snapshot,
+                output_dir=self._resolve_preview_output_dir(),
+                logger=self.logger,
+                snapshot_prefix_override=f"rejected_snapshot_{document_type.key}",
+                filename_suffix=uuid4().hex,
+                extra_payload={
+                    "document_type": "rejected_snapshot",
+                    "rejected_document_type": document_type.key,
+                    "collection": collection_context,
+                },
+            )
+            if path is not None:
+                collection_context["rejected_snapshot_path"] = str(path)
+        self._last_search_extraction_failure = (processo, document_type.key, dict(collection_context))
+        self._record_document_extraction_failure(
+            processo=processo,
+            protocolo_documento=protocolo_documento,
+            document_type=document_type,
+            collection_context=collection_context,
+        )
 
     def _extract_and_process_document_snapshot(
         self,
@@ -4552,10 +4606,6 @@ class SEIScraper:
                 acquisition_diagnostic = acquisition_diagnostic_payload(collection_context, snapshot)
                 collection_context["acquisition_diagnostic_code"] = acquisition_diagnostic["code"]
                 collection_context["acquisition_diagnostic_stage"] = acquisition_diagnostic["stage"]
-                observed_identity = identity_from_source_url(snapshot.get("url"))
-                for field_name in ("document_id", "candidate_id", "source_url"):
-                    if not collection_context.get(field_name) and observed_identity.get(field_name):
-                        collection_context[field_name] = observed_identity[field_name]
                 extraction_state = collection_context["acquisition_state"]["extraction"]
                 technical_code = collection_context["acquisition_diagnostic_code"]
                 must_stop_without_classification = (
@@ -4566,13 +4616,27 @@ class SEIScraper:
                     if extraction_state == "EMPTY_CONTENT":
                         collection_context["acquisition_diagnostic_code"] = "EMPTY_CONTENT"
                         collection_context["acquisition_diagnostic_stage"] = "extraction"
-                    self._record_document_extraction_failure(
+                    observation = snapshot.get("acquisition_observation") or {}
+                    collection_context["extraction_error"] = observation.get("extraction_error", "")
+                    self.logger.warning(
+                        "Processo %s: snapshot rejeitado para %s. motivo=%s candidato='%s'",
+                        processo,
+                        document_type.log_label,
+                        collection_context["acquisition_diagnostic_code"],
+                        self._describe_candidate_for_logs(protocolo_documento, collection_context),
+                    )
+                    self._record_snapshot_failure(
                         processo=processo,
                         protocolo_documento=protocolo_documento,
                         document_type=document_type,
                         collection_context=collection_context,
+                        snapshot=snapshot,
                     )
                     return False
+                observed_identity = identity_from_source_url(snapshot.get("url"))
+                for field_name in ("document_id", "candidate_id", "source_url"):
+                    if not collection_context.get(field_name) and observed_identity.get(field_name):
+                        collection_context[field_name] = observed_identity[field_name]
                 is_valid, validation_reason, analysis = self._validate_snapshot_for_document_type(
                     processo,
                     document_type,
@@ -4684,11 +4748,12 @@ class SEIScraper:
                         }
                     },
                 )
-                self._record_document_extraction_failure(
+                self._record_snapshot_failure(
                     processo=processo,
                     protocolo_documento=protocolo_documento,
                     document_type=document_type,
                     collection_context=failure_context,
+                    snapshot={},
                 )
                 self.logger.warning(
                     "Processo %s: falha resiliente na extracao do documento aberto (%s).",

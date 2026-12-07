@@ -16,6 +16,7 @@ from app.services.portable_paths import PortablePathError
 from app.services.artifact_references import artifact_reference
 from app.services.provenance_enforcement import ProvenanceEnforcementMode, enforce_provenance
 from app.services.pipeline_states import (
+    ACQUISITION_DIAGNOSTIC_STAGES,
     AccessState,
     AcquisitionState,
     DiscoveryState,
@@ -56,14 +57,7 @@ def _optional_text(value: Any) -> str | None:
 def _adapt_acquisition_diagnostic(payload: Mapping[str, Any]) -> dict[str, str]:
     code = _optional_text(payload.get("acquisition_diagnostic_code")) or ""
     stage = _optional_text(payload.get("acquisition_diagnostic_stage")) or ""
-    allowed = {
-        "IFRAME_UNAVAILABLE": "access",
-        "ACCESS_RESTRICTED": "access",
-        "TIMEOUT": "opening",
-        "EMPTY_CONTENT": "extraction",
-        "EXTRACTION_FAILED": "extraction",
-    }
-    if code not in allowed or stage != allowed[code]:
+    if not stage or ACQUISITION_DIAGNOSTIC_STAGES.get(code) != stage:
         return {"code": "", "stage": ""}
     return {"code": code, "stage": stage}
 

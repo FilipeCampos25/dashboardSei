@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -9,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from app.documents.types import DocumentTypeSpec
 from app.services.pipeline_states import (
+    ACQUISITION_DIAGNOSTIC_STAGES,
     AccessState,
     AcquisitionState,
     DiscoveryState,
@@ -106,6 +108,57 @@ def sanitize_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     return sanitized if isinstance(sanitized, dict) else {}
 
 
+def snapshot_has_content(snapshot: dict[str, Any]) -> bool:
+    if str(snapshot.get("text") or "").strip():
+        return True
+    for table in snapshot.get("tables") or ():
+        rows = table.get("rows", ()) if isinstance(table, dict) else table
+        if not isinstance(rows, (list, tuple)):
+            continue
+        # Legacy tables can be stored directly as a row.
+        for row in rows:
+            cells = row if isinstance(row, (list, tuple)) else (row,)
+            if any(cell is not None and str(cell).strip() for cell in cells):
+                return True
+    return False
+
+
+def snapshot_content_issue(snapshot: dict[str, Any]) -> str:
+    """Validate captured content independently of browser readiness and document family."""
+    if snapshot.get("extraction_mode") in (None, "", "html_dom"):
+        raw_text = maybe_fix_mojibake(str(snapshot.get("text") or "")[:8000])
+        text = " ".join(
+            unicodedata.normalize("NFKD", raw_text).encode("ascii", "ignore").decode("ascii").casefold().split()
+        )
+        url = str(snapshot.get("url") or "")
+        try:
+            actions = parse_qs(urlparse(url).query).get("acao", ())
+        except ValueError:
+            actions = ()
+
+        search_labels = (
+            "pesquisar no processo",
+            "tipos de documentos disponiveis neste processo",
+            "ver criterios de pesquisa",
+            "processo nao possui andamentos abertos",
+        )
+        navigation = any(action in {
+            "arvore_processar_html", "arvore_visualizar", "procedimento_trabalhar", "procedimento_visualizar",
+        } for action in actions)
+        if "procedimento_pesquisar" in actions or (
+            navigation and any(label in text for label in search_labels)
+        ) or text.rstrip(".! ") in search_labels:
+            return "SEARCH_PAGE"
+        if text.rstrip(".! ") in {"carregando", "carregando documento", "aguarde", "aguarde carregando"} or (
+            text.startswith("clique aqui para visualizar o conteudo deste documento")
+        ):
+            return "LOADING_PLACEHOLDER"
+        if navigation:
+            return "NAVIGATION_PAGE"
+
+    return "" if snapshot_has_content(snapshot) else "EMPTY_CONTENT"
+
+
 def build_acquisition_state(
     collection_context: Optional[dict[str, Any]] = None,
     snapshot: Optional[dict[str, Any]] = None,
@@ -155,9 +208,7 @@ def build_acquisition_state(
         elif observation.get("extraction_partial") is True:
             extraction = ExtractionState.CONTENT_PARTIAL
         elif observation.get("extraction_complete") is True:
-            has_content = bool(str((snapshot or {}).get("text", "") or "").strip()) or bool(
-                (snapshot or {}).get("tables", []) or []
-            )
+            has_content = snapshot_has_content(snapshot or {})
             extraction = ExtractionState.EXTRACTED if has_content else ExtractionState.EMPTY_CONTENT
 
     return AcquisitionState(state.discovery, opening, access, extraction)
@@ -173,14 +224,7 @@ def acquisition_diagnostic_payload(
     observed = observation if isinstance(observation, dict) else {}
     code = str(observed.get("diagnostic_code") or context.get("acquisition_diagnostic_code") or "").strip()
     stage = str(observed.get("diagnostic_stage") or context.get("acquisition_diagnostic_stage") or "").strip()
-    allowed = {
-        "IFRAME_UNAVAILABLE": "access",
-        "ACCESS_RESTRICTED": "access",
-        "TIMEOUT": "opening",
-        "EMPTY_CONTENT": "extraction",
-        "EXTRACTION_FAILED": "extraction",
-    }
-    if code not in allowed or stage != allowed[code]:
+    if not stage or ACQUISITION_DIAGNOSTIC_STAGES.get(code) != stage:
         return {"code": "", "stage": ""}
     return {"code": code, "stage": stage}
 
@@ -210,8 +254,14 @@ def acquisition_recovery_payload(
         return {"issue_code": "technical_access", "root_cause": "IFRAME_UNAVAILABLE", "recoverable": True}
     if opening == OpeningState.TIMEOUT.value or diagnostic_code == "TIMEOUT":
         return {"issue_code": "technical_timeout", "root_cause": "TIMEOUT", "recoverable": True}
+    if diagnostic_code == "UNSUPPORTED_ATTACHMENT_FORMAT":
+        return {"issue_code": "technical_extraction", "root_cause": diagnostic_code, "recoverable": False}
     if extraction == ExtractionState.EXTRACTION_FAILED.value or diagnostic_code == "EXTRACTION_FAILED":
-        return {"issue_code": "technical_extraction", "root_cause": "EXTRACTION_FAILED", "recoverable": True}
+        return {
+            "issue_code": "technical_extraction",
+            "root_cause": diagnostic_code or "EXTRACTION_FAILED",
+            "recoverable": True,
+        }
     if access == AccessState.ACCESS_RESTRICTED.value or diagnostic_code == "ACCESS_RESTRICTED":
         return {"issue_code": "technical_access_restricted", "root_cause": "ACCESS_RESTRICTED", "recoverable": None}
     if extraction == ExtractionState.EMPTY_CONTENT.value or diagnostic_code == "EMPTY_CONTENT":

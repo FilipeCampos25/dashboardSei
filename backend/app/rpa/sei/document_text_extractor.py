@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 from selenium.common.exceptions import NoSuchFrameException, WebDriverException
 from selenium.webdriver.common.by import By
 
+from app.documents.common import snapshot_content_issue
 from app.rpa.performance_profiler import profiler_sleep, target_span
 
 SNAPSHOT_STAGNANT_READS_FOR_EARLY_FALLBACK = 3
@@ -735,10 +736,16 @@ def _extract_text_from_downloaded_content(
     ocr_dpi: int = 200,
 ) -> Dict[str, Any]:
     if not isinstance(downloaded_content, (bytes, bytearray)) or not downloaded_content:
-        return {}
+        return {"diagnostic_code": "ATTACHMENT_READ_FAILED"}
 
     normalized_content_type = str(content_type or "").lower()
     pdf_content = bytes(downloaded_content)
+    if pdf_content.startswith(b"Rar!\x1a\x07") or normalized_content_type.partition(";")[0].strip() in {
+        "application/rar", "application/x-rar", "application/x-rar-compressed", "application/vnd.rar",
+    }:
+        _log(logger, "warning", "Fallback de arquivo: formato RAR nao suportado.")
+        return {"diagnostic_code": "UNSUPPORTED_ATTACHMENT_FORMAT"}
+
     is_pdf = "application/pdf" in normalized_content_type or pdf_content.startswith(b"%PDF")
     is_zip = (
         "application/zip" in normalized_content_type
@@ -789,7 +796,7 @@ def _extract_text_from_downloaded_content(
                 "Fallback ZIP: nenhum PDF encontrado no zip (bytes=%d).",
                 len(pdf_content),
             )
-            return {}
+            return {"diagnostic_code": "ATTACHMENT_TEXT_UNAVAILABLE"}
         pdf_content = bytes(zip_result.get("pdf_bytes") or b"")
         source_hint = f"zip:{zip_result.get('zip_member') or '-'}"
         _log(logger, "info", "Fallback ZIP: PDF interno selecionado (%s).", source_hint)
@@ -803,7 +810,9 @@ def _extract_text_from_downloaded_content(
             normalized_content_type,
             len(downloaded_content),
         )
-        return {}
+        if normalized_content_type.startswith(("text/html", "application/xhtml+xml")):
+            return {"diagnostic_code": "ATTACHMENT_READ_FAILED"}
+        return {"diagnostic_code": "UNSUPPORTED_ATTACHMENT_FORMAT"}
 
     temp_pdf_path = ""
     try:
@@ -855,8 +864,16 @@ def _extract_text_from_downloaded_content(
             "source_hint": source_hint,
         }
 
+    if text_native:
+        return {
+            "text": text_native,
+            "mode": "pdf_native",
+            "source_url": source_url,
+            "source_hint": source_hint,
+        }
+
     _log(logger, "warning", "Fallback PDF: nao foi possivel extrair texto do anexo.")
-    return {}
+    return {"diagnostic_code": "ATTACHMENT_TEXT_UNAVAILABLE"}
 
 
 def _extract_pdf_text_via_anchor_fallback(
@@ -874,8 +891,8 @@ def _extract_pdf_text_via_anchor_fallback(
 
     with target_span(driver, "snapshot:pdf_fallback_download"):
         downloaded = _download_pdf_with_session(driver, resolved_url, logger=logger)
-    if not downloaded:
-        return {}
+    if not downloaded or int(downloaded.get("status_code") or 0) >= 400:
+        return {"diagnostic_code": "ATTACHMENT_READ_FAILED"}
 
     downloaded_content = downloaded.get("content") or b""
     return _extract_text_from_downloaded_content(
@@ -940,7 +957,7 @@ def _extract_text_via_managed_download_fallback(
                     downloaded_content = candidate_path.read_bytes()
                 except Exception as exc:
                     _log(logger, "warning", "Fallback download: falha ao ler arquivo gerenciado (%s).", exc)
-                    return {}
+                    return {"diagnostic_code": "ATTACHMENT_READ_FAILED"}
 
                 try:
                     result = _extract_text_from_downloaded_content(
@@ -955,7 +972,7 @@ def _extract_text_via_managed_download_fallback(
                 finally:
                     _safe_delete_managed_download(candidate_path, logger=logger)
 
-                if result:
+                if result.get("text"):
                     _log(
                         logger,
                         "info",
@@ -1102,20 +1119,23 @@ def extract_document_snapshot(driver: Any, logger: Any = None) -> Dict[str, Any]
                     break
                 profiler_sleep(min(0.2, remaining))
 
+        fallback_failure = ""
         if (
             should_force_file_fallback
             or not snapshot["text"].strip()
             or _looks_like_placeholder_text(snapshot["text"])
         ):
             fallback = _extract_pdf_text_via_anchor_fallback(driver, logger=logger, ocr_dpi=200)
-            if not fallback:
+            if not fallback.get("text"):
+                fallback_failure = str(fallback.get("diagnostic_code") or "")
                 fallback = _extract_text_via_managed_download_fallback(
                     driver,
                     logger=logger,
                     started_at=snapshot_started_at,
                     ocr_dpi=200,
                 )
-            if fallback:
+                fallback_failure = fallback_failure or str(fallback.get("diagnostic_code") or "")
+            if fallback.get("text"):
                 snapshot["text"] = str(fallback.get("text") or "")
                 snapshot["tables"] = []
                 snapshot["extraction_mode"] = str(fallback.get("mode") or "pdf_fallback")
@@ -1131,8 +1151,29 @@ def extract_document_snapshot(driver: Any, logger: Any = None) -> Dict[str, Any]
                 )
                 return snapshot
 
-        snapshot["tables"] = _extract_tables_in_current_context(driver)
-        snapshot["acquisition_observation"]["extraction_complete"] = True
+        tables_failed = False
+        try:
+            snapshot["tables"] = _extract_tables_in_current_context(driver)
+        except WebDriverException as exc:
+            tables_failed = True
+            _log(logger, "warning", "Visualizacao: falha ao extrair tabelas (%s).", exc)
+
+        observation = snapshot["acquisition_observation"]
+        issue = snapshot_content_issue(snapshot)
+        if fallback_failure and issue in {"EMPTY_CONTENT", "LOADING_PLACEHOLDER", "NAVIGATION_PAGE"}:
+            issue = fallback_failure
+        elif tables_failed and issue == "EMPTY_CONTENT":
+            issue = "EXTRACTION_FAILED"
+        if issue:
+            observation.update(diagnostic_code=issue, diagnostic_stage="extraction")
+            if issue == "EMPTY_CONTENT":
+                observation["extraction_complete"] = True
+            else:
+                observation["extraction_error"] = issue
+        elif tables_failed:
+            observation["extraction_partial"] = True
+        else:
+            observation["extraction_complete"] = True
         _log(
             logger,
             "info",

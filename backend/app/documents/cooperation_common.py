@@ -241,6 +241,7 @@ class CooperationDocumentHandler:
                 "tables_count": 0,
                 "extraction_error": context.get("extraction_error", ""),
                 "json_path": "",
+                "rejected_snapshot_path": context.get("rejected_snapshot_path", ""),
                 "doc_class": "",
                 "resolved_document_type": "",
                 "snapshot_prefix": "",
@@ -298,6 +299,7 @@ class CooperationDocumentHandler:
                 "tables_count": 0,
                 "extraction_error": context.get("extraction_error", ""),
                 "json_path": "",
+                "rejected_snapshot_path": context.get("rejected_snapshot_path", ""),
                 "doc_class": "",
                 "resolved_document_type": "",
                 "snapshot_prefix": "",
@@ -381,6 +383,7 @@ class CooperationDocumentHandler:
             "canonical_reason",
             "canonical_selection_reason",
             "json_path",
+            "rejected_snapshot_path",
         ]
         status_path = output_dir / self._status_filename
         csv_writer.write_csv(self._tracking_records, status_path, columns=columns)

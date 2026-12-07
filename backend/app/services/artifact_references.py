@@ -15,7 +15,7 @@ from app.services.portable_paths import PortableArtifactRef, PortablePathError
 
 
 REFERENCE_FIELDS = frozenset({
-    "json_path", "candidate_json_path", "pt_json_path", "act_json_path",
+    "json_path", "candidate_json_path", "rejected_snapshot_path", "pt_json_path", "act_json_path",
     "ted_json_path", "memorando_json_path", "source_path", "relative_path",
     "source_artifact", "act_chosen_documento", "legacy_json_name", "legacy_artifact",
 })

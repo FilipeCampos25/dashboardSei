@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.config import get_settings
+from app.documents.common import snapshot_content_issue
 from app.services.contract_adapters import V2_SCHEMA_VERSION, adapt_legacy_record, write_v2_sidecar
+from app.services.normalization_contract import DocumentIdentity
 from app.services.portable_paths import PortableArtifactRef
+from app.services.publication_policy import evaluate_document_gold
+from app.services.semantic_states import SemanticState
 from app.services.pipeline_states import (
     AccessState,
     AcquisitionState,
@@ -259,13 +263,16 @@ def _historical_backfill(document: Mapping[str, Any]) -> tuple[dict[str, Any], d
 def determine_family(document: Mapping[str, Any], *, explicit: str | None = None) -> str:
     """Resolve only persisted, exact family signals; never inspect document text."""
 
+    payload = _fixture_payload(document)
+    if payload.get("document_type") == "rejected_snapshot":
+        raise ValueError("rejected snapshot is evidence only")
+
     if explicit is not None:
         family = _clean_signal(explicit)
         if family is None:
             raise ValueError(f"unsupported explicit family: {explicit!r}")
         return family
 
-    payload = _fixture_payload(document)
     metadata = document.get("metadata") if isinstance(document.get("metadata"), Mapping) else {}
     values = [metadata.get("family")]
     for container in (document, payload):
@@ -304,6 +311,37 @@ def _target_for(source: Path, destination: Path, *, relative_to: Path | None) ->
     return destination / relative.parent / f"{relative.stem}.v2.json"
 
 
+def _reprocess_interface_capture(
+    recovered: dict[str, Any],
+    metadata: dict[str, Any],
+    issue: str,
+    source_ref: PortableArtifactRef,
+) -> dict[str, Any]:
+    acquisition = AcquisitionState.from_dict(recovered["acquisition_state"])
+    if acquisition.discovery is DiscoveryState.FOUND:
+        acquisition = replace(acquisition, extraction=ExtractionState.EXTRACTION_FAILED)
+        recovered["acquisition_state"] = acquisition.to_dict()
+        metadata["fields"]["acquisition_state.extraction"] = {
+            "classification": "derived", "reason": issue, "value": acquisition.extraction.value,
+        }
+    record = adapt_legacy_record({
+        **recovered["identity"],
+        "acquisition_state": acquisition.to_dict(),
+        "acquisition_diagnostic_code": issue,
+        "acquisition_diagnostic_stage": "extraction",
+    })
+    decision = evaluate_document_gold(
+        identity=DocumentIdentity.from_dict(recovered["identity"]),
+        acquisition=acquisition,
+        semantic=SemanticState.from_dict(record["semantic_state"]),
+        has_verifiable_content=False,
+    )
+    record["semantic_state"] = decision.semantic_state.to_dict()
+    record["document_gold_decision"] = decision.to_dict()
+    record["artifact_ref"] = source_ref.to_dict()
+    return record
+
+
 def reprocess_snapshot(
     source: str | Path,
     destination: str | Path,
@@ -332,8 +370,12 @@ def reprocess_snapshot(
     except ValueError as exc:
         return ReprocessResult(source_path, "unresolved", stage="family", reason=str(exc))
 
+    payload = _fixture_payload(document)
+    snapshot = payload.get("snapshot")
+    issue = snapshot_content_issue(snapshot) if isinstance(snapshot, dict) else ""
+    is_interface_capture = issue in {"SEARCH_PAGE", "NAVIGATION_PAGE", "LOADING_PLACEHOLDER"}
     try:
-        legacy_record = _normalizer(resolved_family)(_fixture_payload(document), source_path)
+        legacy_record = {} if is_interface_capture else _normalizer(resolved_family)(payload, source_path)
     except Exception as exc:
         return ReprocessResult(
             source_path, "failed", family=resolved_family, stage="normalization",
@@ -341,12 +383,20 @@ def reprocess_snapshot(
         )
     try:
         source_root = source_path.parent if _relative_to is None else _relative_to
-        if resolved_family == "administrative":
+        recovered, backfill_metadata = _historical_backfill(document)
+        if is_interface_capture:
+            record_v2 = _reprocess_interface_capture(
+                recovered,
+                backfill_metadata,
+                issue,
+                PortableArtifactRef.from_path(source_path, root=source_root),
+            )
+        elif resolved_family == "administrative":
             from app.services.documento_administrativo_normalizer import build_administrativo_v2_record
 
             record_v2 = build_administrativo_v2_record(
                 dict(legacy_record),
-                dict(_fixture_payload(document)),
+                dict(payload),
                 source_path=(
                     source_path.name
                     if _relative_to is None
@@ -362,7 +412,6 @@ def reprocess_snapshot(
                 field_names=_FAMILY_FIELDS[resolved_family],
                 artifact_root=source_root,
             )
-        recovered, backfill_metadata = _historical_backfill(document)
         record_v2["identity"] = recovered["identity"]
         record_v2["acquisition_state"] = recovered["acquisition_state"]
         record_v2["backfill_metadata"] = backfill_metadata
