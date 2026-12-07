@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import unicodedata
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -1267,18 +1268,29 @@ def apply_pt_canonical_selection(
         grouped.setdefault(record.get("processo", ""), []).append(record)
 
     for processo_records in grouped.values():
+        identities = {
+            id(record): _pt_document_identity(record, payloads_by_record[id(record)])
+            for record in processo_records
+        }
+        identity_counts = Counter(
+            identity.canonical_identity for identity in identities.values()
+            if identity.canonical_identity is not None
+        )
+        # Repeated evidence must not compete against itself or be selected by
+        # discovery order. Keep all copies in Silver with an explicit diagnostic.
+        duplicated = {key for key, count in identity_counts.items() if count > 1}
         eligible_records = [
             record
             for record in processo_records
             if record.get("publication_status") == PUBLICATION_STATUS_GOLD
             and record.get("validation_status") == VALIDATION_STATUS_VALID
-            and _pt_document_identity(record, payloads_by_record[id(record)]).process_id
-            and _pt_document_identity(record, payloads_by_record[id(record)]).candidate_id
+            and identities[id(record)].canonical_identity is not None
+            and identities[id(record)].canonical_identity not in duplicated
         ]
         decision = select_canonical(
             (
                 CanonicalCandidate(
-                    identity=_pt_document_identity(record, payloads_by_record[id(record)]),
+                    identity=identities[id(record)],
                     score=_safe_int(record.get("canonical_score", "")),
                 )
                 for record in eligible_records
@@ -1286,12 +1298,18 @@ def apply_pt_canonical_selection(
             threshold=threshold,
             min_margin=min_margin,
         )
-        winner_id = decision.winner_candidate_id
+        winner_key = decision.winner_identity.canonical_identity if decision.winner_identity else None
+        eligible_ids = {id(record) for record in eligible_records}
         for record in processo_records:
-            identity = _pt_document_identity(record, payloads_by_record[id(record)])
-            eligible = record in eligible_records
-            selected = eligible and decision.canonical_state is CanonicalState.SELECTED and identity.candidate_id == winner_id
+            identity = identities[id(record)]
+            eligible = id(record) in eligible_ids
+            selected = (
+                eligible
+                and decision.canonical_state is CanonicalState.SELECTED
+                and identity.canonical_identity == winner_key
+            )
             record["canonical_candidate_id"] = identity.candidate_id or ""
+            record["canonical_key"] = identity.canonical_key or ""
             record["canonical_state"] = (
                 CanonicalState.SELECTED.value
                 if selected
@@ -1304,6 +1322,12 @@ def apply_pt_canonical_selection(
             record["canonical_reason"] = (
                 decision.reason.value
                 if eligible
+                else "canonical.ineligible.missing_identity"
+                if identity.canonical_identity is None
+                else "canonical.ineligible.duplicate_identity"
+                if identity.canonical_identity in duplicated
+                else "canonical.ineligible.documentary_requirements_not_met"
+                if record.get("validation_status") == VALIDATION_STATUS_VALID
                 else str(record.get("classification_reason", "") or CanonicalState.INELIGIBLE.value)
             )
             record["canonical_selection_reason"] = decision.reason.value
@@ -1852,6 +1876,7 @@ def export_normalized_csv(output_dir: Path, logger: Any = None) -> Dict[str, Any
         "captured_focus_fields",
         "canonical_score",
         "canonical_candidate_id",
+        "canonical_key",
         "canonical_state",
         "canonical_reason",
         "canonical_selection_reason",

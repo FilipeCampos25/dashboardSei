@@ -39,8 +39,8 @@ class CanonicalCandidate:
     def __post_init__(self) -> None:
         if not isinstance(self.identity, DocumentIdentity):
             raise TypeError("identity must be a DocumentIdentity")
-        if not self.identity.candidate_id:
-            raise ValueError("identity.candidate_id must be present")
+        if not self.identity.canonical_key:
+            raise ValueError("identity must contain a document_id or candidate_id")
         object.__setattr__(self, "score", _finite_number(self.score, "score"))
 
 
@@ -132,9 +132,9 @@ def select_canonical(
     evaluated = tuple(candidates)
     if any(not isinstance(candidate, CanonicalCandidate) for candidate in evaluated):
         raise TypeError("candidates must contain only CanonicalCandidate values")
-    candidate_ids = [candidate.identity.candidate_id for candidate in evaluated]
-    if len(candidate_ids) != len(set(candidate_ids)):
-        raise ValueError("candidate_id values must be unique")
+    canonical_ids = [(candidate.identity.process_id, candidate.identity.canonical_key) for candidate in evaluated]
+    if len(canonical_ids) != len(set(canonical_ids)):
+        raise ValueError("canonical identity values must be unique")
     if not evaluated:
         return _decision(CanonicalState.UNRESOLVED, CanonicalReasonCode.NO_CANDIDATE, floor, margin_required)
 

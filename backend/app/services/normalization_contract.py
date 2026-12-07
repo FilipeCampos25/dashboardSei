@@ -55,6 +55,25 @@ class DocumentIdentity:
             value = _clean_text(getattr(self, field_name))
             object.__setattr__(self, field_name, value or None)
 
+    @property
+    def canonical_key(self) -> Optional[str]:
+        """Typed key within a process; never repurpose either original ID.
+
+        An attachment is the most specific evidence when both IDs are present.
+        Paths, URLs and capture metadata deliberately do not participate.
+        """
+        if self.candidate_id:
+            return f"attachment:{self.candidate_id}"
+        if self.document_id:
+            return f"document:{self.document_id}"
+        return None
+
+    @property
+    def canonical_identity(self) -> Optional[tuple[str, str]]:
+        """Process-scoped identity for comparisons across disputes."""
+        key = self.canonical_key
+        return (self.process_id, key) if self.process_id and key else None
+
     def to_dict(self) -> Dict[str, Optional[str]]:
         return {
             "process_id": self.process_id,

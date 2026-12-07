@@ -144,9 +144,9 @@ class CanonicalSelectionTests(unittest.TestCase):
         )
         self.assert_decision(decision, CanonicalState.TIE, CanonicalReasonCode.TIE)
 
-    def test_missing_and_duplicate_candidate_ids_are_rejected(self) -> None:
+    def test_missing_and_duplicate_canonical_identities_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            CanonicalCandidate(identity=DocumentIdentity(process_id="P1", document_id="D1"), score=10)
+            CanonicalCandidate(identity=DocumentIdentity(process_id="P1"), score=10)
         duplicate = [self.candidate("A", 10), self.candidate("A", 9)]
         with self.assertRaises(ValueError):
             select_canonical(duplicate, threshold=5, min_margin=1)
