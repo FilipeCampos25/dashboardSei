@@ -1,6 +1,6 @@
 # Etapa 3.1 — Classificação e seleção canônica de ACTs
 
-**Status IMPLEMENTED, aguardando revisão humana.** A Etapa 2 foi aprovada em 07/12/2026 e preservada no commit `aee05e977bf122d5b344c232eb640ea1f0a8f42f` (`fix(extracao): validar conteudo documental e preservar diagnosticos de aquisicao`).
+**Status VALIDATED.** A revisão humana aprovou a Etapa 3.1 para prosseguimento em 07/12/2026. A implementação foi revisada e confirmada no commit independente `f7ef1b3de27def65cb026ac038961685f49eded0`. A Etapa 2 foi aprovada em 07/12/2026 e preservada no commit `aee05e977bf122d5b344c232eb640ea1f0a8f42f` (`fix(extracao): validar conteudo documental e preservar diagnosticos de aquisicao`).
 
 ## Diagnóstico
 
@@ -90,4 +90,4 @@ git diff --check
 
 O inventário sem captura permite avaliar os títulos e a triagem, com conteúdo indeterminado. A avaliação dos seis ACTs recuperados se limita às evidências disponíveis na rodada observada. A taxa de erro em outras rodadas e a verificação de assinaturas em sistema externo ficam em aberto. O anexo S/N tem forma contratual e sinais de mensagem que merecem revisão, com vínculo ao processo anfitrião ainda insuficiente. O tratamento da proveniência das vigências continua pendente. Os diagnósticos e saídas comparativas estão em `_tmp_act_31/`, ignorado pelo Git.
 
-Commit independente sugerido `fix(act): distinguir identidade documental de referencias na selecao canonica`.
+Commit independente confirmado `fix(act): distinguir identidade documental de referencias na selecao canonica`.

@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from app.config import get_settings
+from app.documents.common import document_extraction_issue, persisted_acquisition_state
 from app.output import csv_writer
 from app.services.act_field_consolidation import consolidate_act_fields
 from app.services.canonical_selection import CanonicalCandidate, select_canonical
@@ -2436,6 +2437,7 @@ def build_act_v2_record(
             "document_id": identity.document_id,
             "candidate_id": identity.candidate_id,
             "source_url": identity.source_url,
+            "acquisition_state": record.get("acquisition_state") or persisted_acquisition_state(payload),
         }
     )
     adapted["fields"] = [field.to_dict() for field in field_results]
@@ -2511,6 +2513,17 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         # Acquisition uses the original assessment to control its search loop.
         review_act_identity=True,
     )
+    if analysis["is_canonical_candidate"] and (issue := document_extraction_issue(payload)):
+        analysis.update(
+            is_canonical_candidate=False,
+            validation_status=VALIDATION_STATUS_REJECTED,
+            publication_status=PUBLICATION_STATUS_SILVER,
+            normalization_status="descartado_semantico",
+            classification_reason=issue,
+            discard_reason=issue,
+            function_reason=issue,
+            extraction_issue=issue,
+        )
 
     numero_acordo = ""
     data_assinatura = ""
@@ -2655,6 +2668,7 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         "document_function": analysis.get("document_function", ""),
         "resolved_function": analysis.get("resolved_function"),
         "function_reason": analysis.get("function_reason", ""),
+        "extraction_issue": analysis.get("extraction_issue", ""),
         "canon_rejection_reason": ""
         if analysis.get("publication_status") == PUBLICATION_STATUS_GOLD
         else (analysis.get("classification_reason", "") or analysis.get("discard_reason", "")),
@@ -2880,6 +2894,7 @@ def export_normalized_csv(
                 if id(record) in competing
                 else str(
                     identity_rejections.get(id(record))
+                    or record.get("extraction_issue")
                     or record.get("affinity_reason_code", "")
                     or record.get("function_reason", "")
                     or record.get("classification_reason", "")

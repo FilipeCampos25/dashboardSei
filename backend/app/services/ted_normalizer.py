@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from app.services.artifact_references import optional_artifact
 from app.config import get_settings
+from app.documents.common import document_extraction_issue, persisted_acquisition_state
 from app.output import csv_writer
 from app.services.act_normalizer import PUBLICATION_STATUS_GOLD, PUBLICATION_STATUS_SILVER
 from app.services.canonical_selection import CanonicalCandidate, select_canonical
@@ -1116,9 +1117,7 @@ def build_ted_v2_record(
     """Adapt existing TED field diagnostics without changing legacy resolution."""
 
     identity = _ted_document_identity(record, payload)
-    snapshot = payload.get("snapshot", {}) if isinstance(payload.get("snapshot", {}), dict) else {}
     collection = payload.get("collection", {}) if isinstance(payload.get("collection", {}), dict) else {}
-    text = str(snapshot.get("text", "") or "")
     ted_classification = classification or _classify_ted_payload(payload)
     policy_results = apply_ted_field_policy(ted_classification.resolved_function, list(diagnostics))
     field_results: List[FieldResult] = []
@@ -1177,7 +1176,9 @@ def build_ted_v2_record(
             "candidate_id": identity.candidate_id,
             "source_url": identity.source_url,
             "found": collection.get("found"),
-            "acquisition_state": collection.get("acquisition_state") or payload.get("acquisition_state"),
+            "acquisition_state": persisted_acquisition_state(payload),
+            "acquisition_diagnostic_code": record.get("acquisition_diagnostic_code"),
+            "acquisition_diagnostic_stage": record.get("acquisition_diagnostic_stage"),
         }
     )
     adapted["fields"] = [field.to_dict() for field in field_results]
@@ -1216,7 +1217,7 @@ def build_ted_v2_record(
     )
     acquisition = AcquisitionState.from_dict(adapted["acquisition_state"])
     semantic = SemanticState.from_dict(adapted["semantic_state"])
-    has_verifiable_content = bool(text.strip()) or bool(snapshot.get("tables", []) or [])
+    has_verifiable_content = not document_extraction_issue(payload)
     instrument_gate_semantic = semantic
     if has_verifiable_content and not (
         semantic.function is DocumentFunctionState.INSTRUMENT
@@ -1384,11 +1385,13 @@ def export_normalized_csv(
         if not row.get("validation_status"):
             row["validation_status"] = _clean_spaces(record.get("validation_status", ""))
         classification = _classify_ted_payload(payload)
+        extraction_issue = document_extraction_issue(payload)
         legacy_status = _clean_spaces(record.get("publication_status", "")) or row["publication_status"]
         if record.get("publication_status") == PUBLICATION_STATUS_GOLD:
             diagnostics.extend(field_diagnostics)
             if (
-                classification.function == DocumentFunctionState.RELATED.value
+                extraction_issue
+                or classification.function == DocumentFunctionState.RELATED.value
                 or classification.reason == TED_REASON_CONFLICTING_HEADINGS
             ):
                 legacy_status = PUBLICATION_STATUS_SILVER
@@ -1397,6 +1400,8 @@ def export_normalized_csv(
         if settings.v2_dual_write:
             v2_row = dict(row)
             v2_row["publication_status"] = legacy_status
+            if extraction_issue:
+                v2_row.update(acquisition_diagnostic_code=extraction_issue, acquisition_diagnostic_stage="extraction")
             v2_inputs.append((v2_row, payload, field_diagnostics, json_path, classification))
 
     csv_path = output_dir / "ted_normalizado_latest.csv"

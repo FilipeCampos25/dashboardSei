@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.config import get_settings
-from app.documents.common import snapshot_content_issue
+from app.documents.common import persisted_acquisition_state, snapshot_content_issue
 from app.services.contract_adapters import V2_SCHEMA_VERSION, adapt_legacy_record, write_v2_sidecar
 from app.services.normalization_contract import DocumentIdentity
 from app.services.portable_paths import PortableArtifactRef
@@ -209,8 +209,8 @@ def _historical_backfill(document: Mapping[str, Any]) -> tuple[dict[str, Any], d
             "classification": classification, "reason": reason, "value_present": bool(value)
         }
 
-    explicit_state = payload.get("acquisition_state")
-    if isinstance(explicit_state, Mapping):
+    explicit_state = persisted_acquisition_state(payload)
+    if explicit_state is not None:
         acquisition = AcquisitionState.from_dict(explicit_state)
         for dimension, value in acquisition.to_dict().items():
             fields[f"acquisition_state.{dimension}"] = {
@@ -395,8 +395,9 @@ def reprocess_snapshot(
             from app.services.documento_administrativo_normalizer import build_administrativo_v2_record
 
             record_v2 = build_administrativo_v2_record(
-                dict(legacy_record),
+                {**legacy_record, "acquisition_state": recovered["acquisition_state"]},
                 dict(payload),
+                identity=DocumentIdentity.from_dict(recovered["identity"]),
                 source_path=(
                     source_path.name
                     if _relative_to is None

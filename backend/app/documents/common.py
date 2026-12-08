@@ -5,7 +5,7 @@ import re
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 from urllib.parse import parse_qs, urlparse
 
 from app.documents.types import DocumentTypeSpec
@@ -157,6 +157,31 @@ def snapshot_content_issue(snapshot: dict[str, Any]) -> str:
             return "NAVIGATION_PAGE"
 
     return "" if snapshot_has_content(snapshot) else "EMPTY_CONTENT"
+
+
+def persisted_acquisition_state(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Read the explicit acquisition state from current and historical snapshots."""
+    collection = payload.get("collection")
+    for container in (payload, collection):
+        if isinstance(container, Mapping):
+            for key in ("acquisition_state", "acquisition_state_v2"):
+                state = container.get(key)
+                if isinstance(state, Mapping) and state:
+                    return state
+    return None
+
+
+def document_extraction_issue(payload: dict[str, Any]) -> str:
+    """Check a persisted document before trusting its recorded publication status."""
+    snapshot = payload.get("snapshot")
+    issue = snapshot_content_issue(snapshot if isinstance(snapshot, dict) else {})
+    if issue:
+        return issue
+    state = persisted_acquisition_state(payload) or {}
+    extraction = state.get("extraction")
+    if extraction in (ExtractionState.EXTRACTION_FAILED, ExtractionState.EMPTY_CONTENT):
+        return ExtractionState(extraction).value
+    return ""
 
 
 def build_acquisition_state(

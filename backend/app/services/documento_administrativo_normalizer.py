@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from app.services.artifact_references import resolve_artifact
 from app.config import get_settings
-from app.documents.common import identity_from_source_url, snapshot_content_issue
+from app.documents.common import document_extraction_issue, identity_from_source_url, persisted_acquisition_state
 from app.output import csv_writer
 from app.services.act_normalizer import (
     DOC_CLASS_MEMORANDO,
@@ -600,11 +600,15 @@ def _admin_raw_evidence(field_name: str, record: Dict[str, Any], payload: Dict[s
 
 
 def build_administrativo_v2_record(
-    record: Dict[str, Any], payload: Dict[str, Any], *, source_path: str | Path | None = None
+    record: Dict[str, Any],
+    payload: Dict[str, Any],
+    *,
+    source_path: str | Path | None = None,
+    identity: DocumentIdentity | None = None,
 ) -> Dict[str, Any]:
     """Preserve legacy output and resolve the administrative date contextually in V2."""
 
-    identity = _admin_identity(record, payload)
+    identity = identity if identity is not None else _admin_identity(record, payload)
     collection = payload.get("collection", {}) if isinstance(payload.get("collection"), dict) else {}
     snapshot = payload.get("snapshot", {}) if isinstance(payload.get("snapshot"), dict) else {}
     text = _snapshot_text(snapshot)
@@ -616,9 +620,8 @@ def build_administrativo_v2_record(
         source_path=source_path,
     )
     acquisition = AcquisitionState.from_dict(adapt_legacy_record({
-        **record,
         "found": record.get("found", collection.get("found")),
-        "acquisition_state": record.get("acquisition_state") or collection.get("acquisition_state"),
+        "acquisition_state": record.get("acquisition_state") or persisted_acquisition_state(payload),
     })["acquisition_state"])
     resolved_class = _clean_spaces(record.get("doc_class") or record.get("resolved_document_type")) or None
     location = EvidenceLocation(source_path=str(source_path)) if source_path else None
@@ -693,18 +696,13 @@ def build_administrativo_v2_record(
         ))
     adapted = adapt_legacy_record({
         **record,
+        "processo": identity.process_id,
         "process_id": identity.process_id,
         "document_id": identity.document_id,
         "candidate_id": identity.candidate_id,
         "source_url": identity.source_url,
         "found": record.get("found", collection.get("found")),
-        "acquisition_state": (
-            record.get("acquisition_state")
-            or collection.get("acquisition_state")
-            or collection.get("acquisition_state_v2")
-            or payload.get("acquisition_state")
-            or payload.get("acquisition_state_v2")
-        ),
+        "acquisition_state": acquisition.to_dict(),
         "acquisition_diagnostic_code": (
             record.get("acquisition_diagnostic_code")
             or collection.get("acquisition_diagnostic_code")
@@ -729,7 +727,7 @@ def build_administrativo_v2_record(
     adapted["legacy_publication_status"] = record.get("publication_status")
     adapted["legacy_json_name"] = str(source_path or record.get("json_path") or "") or None
     previous_semantic = SemanticState.from_dict(adapted["semantic_state"])
-    has_verifiable_content = bool(text.strip()) or bool(snapshot.get("tables", []) or [])
+    has_verifiable_content = not document_extraction_issue(payload)
     resolved_function = (
         _clean_spaces(record.get("funcao_administrativa")) or None
         if has_verifiable_content
@@ -752,7 +750,7 @@ def build_administrativo_v2_record(
     ).to_dict()
     decision = evaluate_document_gold(
         identity=identity,
-        acquisition=AcquisitionState.from_dict(adapted["acquisition_state"]),
+        acquisition=acquisition,
         semantic=SemanticState.from_dict(adapted["semantic_state"]),
         has_verifiable_content=has_verifiable_content,
     )
@@ -771,12 +769,9 @@ def export_normalized_csv(output_dir: Path, records: List[Dict[str, Any]], logge
         payload = _read_json(json_path)
         if not payload:
             continue
-        snapshot = payload.get("snapshot")
-        if isinstance(snapshot, dict) and snapshot_content_issue(snapshot) in {
-            "SEARCH_PAGE", "NAVIGATION_PAGE", "LOADING_PLACEHOLDER",
-        }:
+        if issue := document_extraction_issue(payload):
             if logger is not None:
-                logger.warning("Snapshot administrativo excluido da publicacao por conter interface: %s", json_path.name)
+                logger.warning("Snapshot administrativo excluido da publicacao (%s): %s", issue, json_path.name)
             continue
         normalized = build_normalized_record(payload, json_path, fallback_record=record)
         normalized_rows.append(normalized)

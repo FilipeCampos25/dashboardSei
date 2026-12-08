@@ -183,8 +183,14 @@ class ArtifactReferenceTests(unittest.TestCase):
         from app.services import ted_normalizer, documento_administrativo_normalizer
         settings = get_settings().model_copy(update={"v2_dual_write": True})
         relative_root = Path(os.path.relpath(self.root, Path.cwd()))
-        for module in (ted_normalizer, documento_administrativo_normalizer):
+        for module, body in (
+            (ted_normalizer, "TERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nOBJETO: cooperação técnica."),
+            (documento_administrativo_normalizer, "Memorando 1/2026\nAssunto: Acompanhamento técnico."),
+        ):
             with self.subTest(module=module.__name__), patch.object(module, "get_settings", return_value=settings):
+                (self.root / "candidates/same.json").write_text(json.dumps({
+                    "processo": "P1", "collection": {"document_id": "111"}, "snapshot": {"text": body},
+                }), encoding="utf-8")
                 records = [{"json_path": "candidates/same.json", "processo": "P1",
                             "publication_status": module.PUBLICATION_STATUS_GOLD}]
                 result = module.export_normalized_csv(relative_root, records=records)

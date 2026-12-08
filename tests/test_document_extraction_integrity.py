@@ -7,6 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -20,6 +21,8 @@ from app.documents import resolve_document_types
 from app.documents.common import acquisition_diagnostic_payload, acquisition_state_payload
 from app.rpa import scraping
 from app.rpa.sei import document_text_extractor as extractor
+from app.services import act_normalizer, pt_normalizer, ted_normalizer
+from app.services import documento_administrativo_normalizer as administrative_normalizer
 from app.services.artifact_references import normalize_references
 from app.services.contract_adapters import adapt_legacy_record
 from app.services.documento_administrativo_normalizer import export_normalized_csv
@@ -250,6 +253,103 @@ class DocumentExtractionIntegrityTests(unittest.TestCase):
             self.assertEqual(record["semantic_state"]["classification"], "NOT_CLASSIFIED")
             self.assertEqual(record["acquisition_state"]["extraction"], "EXTRACTION_FAILED")
             self.assertEqual(record["acquisition_diagnostic"]["code"], "NAVIGATION_PAGE")
+
+    def test_exporters_recheck_persisted_extraction_before_publishing(self):
+        process = "60090.000001/2026-00"
+        families = (
+            (pt_normalizer, "pt", "plano_trabalho", (
+                "PLANO DE TRABALHO\nParticipe 2: UNIVERSIDADE FEDERAL DE TESTE CNPJ 00.000.000/0001-00.\n"
+                "OBJETO: cooperacao tecnica para pesquisa aplicada.\n"
+                "Periodo de Execucao 1 de janeiro de 2026 a 31 de dezembro de 2026.\n"
+                "Meta 1 - Implantar rotina de acompanhamento.\nAcao 1 - Realizar reunioes tecnicas."
+            )),
+            (act_normalizer, "act", "acordo_cooperacao_tecnica", (
+                f"PROCESSO No {process}. ACORDO DE COOPERACAO TECNICA QUE ENTRE SI CELEBRAM O CENSIPAM "
+                "E O PARCEIRO. CLAUSULA PRIMEIRA - DO OBJETO. O objeto do presente acordo e a cooperacao."
+            )),
+            (ted_normalizer, "ted", "termo_execucao_descentralizada", (
+                "TERMO DE EXECUÇÃO DESCENTRALIZADA Nº 01/2026\nOBJETO: cooperação técnica."
+            )),
+            (administrative_normalizer, "memorando", "memorando_entendimentos", (
+                "Memorando 1/2026\nAssunto: Acompanhamento técnico.\nSolicito atualização dos dados."
+            )),
+        )
+        cases = (
+            ("valid", {}, "EXTRACTED"),
+            ("navigation", {"url": NAVIGATION_URL}, "EXTRACTED"),
+            ("empty", {"text": "", "tables": [{"rows": [[" "]]}]}, "EXTRACTED"),
+            ("failed", {}, "EXTRACTION_FAILED"),
+        )
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            for module, family, prefix, body in families:
+                for case, snapshot_overrides, extraction in cases:
+                    with self.subTest(family=family, case=case):
+                        output = root / family / case
+                        output.mkdir(parents=True)
+                        path = output / f"{prefix}_test.json"
+                        payload = {
+                            "processo": process,
+                            "requested_type": family,
+                            "collection": {"found": True, "document_id": "111"},
+                            "acquisition_state": {
+                                "discovery": "FOUND", "opening": "OPENED", "access": "ACCESSIBLE",
+                                "extraction": extraction,
+                            },
+                            "snapshot": {"text": body, "url": DOCUMENT_URL, **snapshot_overrides},
+                        }
+                        path.write_text(json.dumps(payload), encoding="utf-8")
+                        options = {}
+                        if family in {"memorando", "ted"}:
+                            options["records"] = [{"publication_status": "published_gold", "json_path": path.name}]
+                        with patch.object(module, "get_settings", return_value=SimpleNamespace(
+                            v2_dual_write=True, pt_canonical_minimum_score=0, pt_canonical_minimum_margin=1,
+                            act_canonical_minimum_score=0, act_canonical_minimum_margin=1,
+                            ted_canonical_minimum_score=2, ted_canonical_minimum_margin=1,
+                        )):
+                            result = module.export_normalized_csv(output, **options)
+                        self.assertEqual(int(case == "valid"), result["records"])
+                        sidecar = json.loads(result["v2_path"].read_text(encoding="utf-8"))["records"]
+                        if case == "valid":
+                            self.assertEqual("111", sidecar[0]["identity"]["document_id"])
+                            self.assertEqual("EXTRACTED", sidecar[0]["acquisition_state"]["extraction"])
+                            if family in {"pt", "act"}:
+                                self.assertEqual("SELECTED", sidecar[0]["semantic_state"]["canonical"])
+                                self.assertEqual("PUBLISHED", sidecar[0]["semantic_state"]["publication"])
+                        elif family == "ted":
+                            self.assertFalse(sidecar[0]["ted_canonical_candidate"]["eligible"])
+                            self.assertEqual("BLOCKED", sidecar[0]["document_gold_decision"]["semantic_state"]["publication"])
+                        self.assertEqual(payload, json.loads(path.read_text(encoding="utf-8")))
+
+    def test_administrative_replay_uses_backfilled_identity_in_gold_and_evidence(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            path = root / "memo.json"
+            payload = {
+                "processo": "60090.000001/2026-00", "document_type": "memorando",
+                "collection": {"document_id": "111", "source_url": f"{DOCUMENT_URL}&id_documento=111"},
+                "acquisition_state": {
+                    "discovery": "FOUND", "opening": "OPENED", "access": "ACCESSIBLE", "extraction": "EXTRACTED",
+                },
+                "snapshot": {
+                    "url": f"{DOCUMENT_URL}&preview=1", "text": "Memorando 1/2026\nAssunto: Acompanhamento técnico.",
+                },
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with patch("app.services.offline_reprocessor.get_settings", return_value=Mock(offline_only=True)):
+                result = reprocess_snapshot(path, root / "replay")
+            self.assertEqual("processed", result.status)
+            record = json.loads(result.output.read_text(encoding="utf-8"))["record"]
+            identity = record["identity"]
+            self.assertEqual("111", identity["document_id"])
+            self.assertIsNone(identity["source_url"])
+            self.assertIn("identity.source_url", record["backfill_metadata"]["conflicts"])
+            self.assertEqual(identity, record["document_gold_decision"]["identity"])
+            evidence_sources = [evidence["source_document"] for field in record["fields"]
+                                for evidence in field["evidences"] if evidence["source_document"]]
+            self.assertTrue(evidence_sources)
+            self.assertTrue(all(source == identity for source in evidence_sources))
+            self.assertEqual("memo.json", record["artifact_ref"]["relative_path"])
 
 
 if __name__ == "__main__":

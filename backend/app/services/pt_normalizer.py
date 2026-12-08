@@ -6,7 +6,7 @@ import re
 import shutil
 import unicodedata
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import pandas as pd
 
 from app.config import get_settings
+from app.documents.common import document_extraction_issue, persisted_acquisition_state
 from app.output import csv_writer
 from app.services.canonical_selection import CanonicalCandidate, select_canonical
 from app.services.contract_adapters import (
@@ -38,7 +39,7 @@ from app.services.normalization_contract import (
     make_field,
     make_missing_field,
 )
-from app.services.semantic_states import CanonicalState
+from app.services.semantic_states import CanonicalState, ClassificationState, PublicationState, SemanticState
 from app.services.temporal_duration import add_inclusive_duration
 
 ATTRIBUICOES_COLUMN = "atribuições_raw"
@@ -46,6 +47,7 @@ REQUESTED_TYPE_PT = "pt"
 RESOLVED_TYPE_PT = "plano_trabalho"
 VALIDATION_STATUS_VALID = "valid_for_requested_type"
 VALIDATION_STATUS_NON_CANONICAL = "related_but_not_canonical"
+VALIDATION_STATUS_REJECTED = "rejected_snapshot"
 PUBLICATION_STATUS_GOLD = "published_gold"
 PUBLICATION_STATUS_SILVER = "retained_silver"
 PERIOD_SOURCE_DIRECT = "direct_label"
@@ -1682,9 +1684,21 @@ def build_pt_v2_record(
             "document_id": identity.document_id,
             "candidate_id": identity.candidate_id,
             "source_url": identity.source_url,
+            "acquisition_state": record.get("acquisition_state") or persisted_acquisition_state(payload),
         }
     )
     adapted["fields"] = [field.to_dict() for field in field_results]
+    if (
+        record.get("canonical_state") == CanonicalState.SELECTED.value
+        and record.get("publication_status") == PUBLICATION_STATUS_GOLD
+    ):
+        adapted["semantic_state"] = replace(
+            SemanticState.from_dict(adapted["semantic_state"]),
+            classification=ClassificationState.CONFIRMED,
+            resolved_class=record.get("resolved_document_type") or RESOLVED_TYPE_PT,
+            canonical=CanonicalState.SELECTED,
+            publication=PublicationState.PUBLISHED,
+        ).to_dict()
     adapted["execution_entries"] = _execution_entries_v2(
         payload.get("snapshot", {}) or {},
         identity,
@@ -1727,6 +1741,10 @@ def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], js
         or period["period_warning"]
         or CLASSIFICATION_REASON_PT
     )
+    if validation_status == VALIDATION_STATUS_VALID and (issue := document_extraction_issue(payload)):
+        validation_status = VALIDATION_STATUS_REJECTED
+        is_canonical_candidate = False
+        classification_reason = issue
     parceiro = _extract_partner(snapshot, preview)
     objeto = _extract_objeto(snapshot, preview)
     atribuicoes = _extract_atribuicoes(snapshot)
