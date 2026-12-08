@@ -71,6 +71,35 @@ class OfflineReprocessorTests(unittest.TestCase):
                     result = module.reprocess_snapshot(FIXTURES / filename, Path(temporary) / family)
                     self.assertEqual((result.status, result.family), ("processed", family))
 
+    def test_ted_replay_preserves_both_monetary_sources_and_their_identity(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            source = root / "synthetic_ted.json"
+            source.write_text(json.dumps({
+                "document_type": "ted",
+                "processo": "TESTE-TED",
+                "collection": {"document_id": "42"},
+                "snapshot": {
+                    "text": "TERMO DE EXECUÇÃO DESCENTRALIZADA 1/2026\nOBJETO: Entrega de teste.\nValor global: R$ 100,00.",
+                    "tables": [{"rows": [["Valor global", "200,00"]]}],
+                },
+            }), encoding="utf-8")
+            before = _digest(source)
+            result = module.reprocess_snapshot(source, root / "derived")
+            self.assertEqual(result.status, "processed", result.reason)
+            envelope = json.loads(result.output.read_text(encoding="utf-8"))
+            record = envelope["record"]
+            field = next(f for f in record["fields"] if f["field_name"] == "valor_global")
+            self.assertEqual((field["state"], field["value"]), ("CONFLICT", None))
+            self.assertEqual({d["value"] for d in record["ted_field_diagnostics"][0]["candidate_evidences"]},
+                             {"100.00", "200.00"})
+            self.assertEqual(record["identity"]["document_id"], "42")
+            self.assertEqual(len(field["evidences"]), 2)
+            for evidence in field["evidences"]:
+                self.assertEqual(evidence["source_document"], record["identity"])
+                self.assertEqual(evidence["location"]["source_path"], envelope["source_artifact"])
+            self.assertEqual(_digest(source), before)
+
     def test_explicit_family_is_supported_but_unknown_family_is_not_guessed(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
             root = Path(temporary)

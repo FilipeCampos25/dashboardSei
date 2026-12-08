@@ -6,7 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -189,6 +189,8 @@ class ExtractedField:
 
     @property
     def status(self) -> str:
+        if self.warning in _MONEY_DIAGNOSTICS:
+            return _MONEY_DIAGNOSTICS[self.warning][0]
         return "extracted" if self.value else "missing"
 
 
@@ -337,41 +339,208 @@ def _section_from_text(text: str, headings: Sequence[str], stop_headings: Sequen
     return ExtractedField(value=_clean_spaces(body), raw_value=raw, source="snapshot.text", rule_id="ted.text.section")
 
 
+_TED_MONEY_INSTRUMENT = r"(?:do (?:presente )?|deste |a este )(?:TED|termo de execu[cç][aã]o descentralizada)"
+_TED_MONEY_LABEL = (
+    rf"\b(?:valor global(?: {_TED_MONEY_INSTRUMENT})?|valor (?:total )?{_TED_MONEY_INSTRUMENT}"
+    rf"|valor total atribu[ií]do {_TED_MONEY_INSTRUMENT})\b"
+)
+_TED_MONEY_INLINE = re.compile(
+    rf"{_TED_MONEY_LABEL}(?:\s*\(R\$\))?\s*(?:[:=–]\s*|(?:[eé](?: de)?|de)\s+|\s)",
+    re.IGNORECASE,
+)
+_TED_MONEY_HEADING = re.compile(
+    rf"(?:\d+(?:\.\d+)*[.)]?\s+)?(?:o )?{_TED_MONEY_LABEL}(?:\s*\(R\$\))?(?:\s*(?::|[eé](?: de)?|de))?",
+    re.IGNORECASE,
+)
+_MONEY_TOKEN = re.compile(r"(?P<currency>R\$\s*)?(?P<number>[+-]?\d+(?:[.,]\s*\d+)*)", re.IGNORECASE)
+_BRL_DECIMAL = re.compile(r"(?:\d+|\d{1,3}(?:\.\d{3})+),\d{2}")
+_MONEY_DIAGNOSTICS = {
+    "conflicting_global_amounts": ("conflict", FieldState.CONFLICT),
+    "ambiguous_global_amount": ("ambiguous", FieldState.UNRESOLVED),
+    "invalid_global_amount": ("invalid", FieldState.UNRESOLVED),
+}
+_NUMBER_IN_WORDS = re.compile(
+    r"(?:zero|um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|treze|"
+    r"quatorze|catorze|quinze|dezesseis|dezessete|dezoito|dezenove|vinte|trinta|quarenta|"
+    r"cinquenta|sessenta|setenta|oitenta|noventa|cem|cento|\w+(?:ent|cent)[oa]s|mil)\b",
+    re.IGNORECASE,
+)
+_AMOUNT_ALTERNATIVE = re.compile(r"\s*(?:ou\b|a\b|e\b|[-–])\s*(?:R\$\s*)?\d", re.IGNORECASE)
+
+
+def _read_brl_amount(raw: str) -> tuple[str, str]:
+    """Read a complete amount at the start of a value slot already identified by context."""
+    match = _MONEY_TOKEN.match(raw)
+    if not match:
+        if re.match(r"(?i)(?:entre|at[eé]|cerca de|aproximadamente)\b", raw) or (
+            _NUMBER_IN_WORDS.match(raw) and re.search(r"\b(?:reais|centavos)\b", raw, re.IGNORECASE)
+        ):
+            return "", "ambiguous_global_amount"
+        return "", "invalid_global_amount" if raw.upper().startswith("R$") else ""
+    number = match["number"].replace(" ", "")
+    suffix = raw[match.end():]
+    if re.match(r"\s*(?:%|/|[.,]+\s*\d)|\s+\d|-\d|\w", suffix):
+        return "", "invalid_global_amount"
+    if re.match(r"\s+(?:unidades?|itens?|parcelas?|anos?|meses?|dias?)\b", suffix, re.IGNORECASE):
+        return "", "invalid_global_amount"
+    after_words = re.sub(r"^\s*\([^)]*\)", "", suffix, count=1)
+    if _AMOUNT_ALTERNATIVE.match(after_words) or re.match(
+        r"\s+(?:mil|milh[aã]o|milh[oõ]es|bilh[aã]o|bilh[oõ]es)\b", suffix, re.IGNORECASE,
+    ):
+        return "", "ambiguous_global_amount"
+    if _BRL_DECIMAL.fullmatch(number):
+        return format(Decimal(number.replace(".", "").replace(",", ".")), ".2f"), ""
+    if match["currency"] and re.fullmatch(r"\d+(?:\.\d{2})?", number):
+        return format(Decimal(number), ".2f"), ""
+    if re.fullmatch(r"\d+", number) and re.match(r"\s+reais\b", suffix, re.IGNORECASE):
+        return format(Decimal(number), ".2f"), ""
+    if re.fullmatch(r"\d+(?:\.\d{3})*", number):
+        return "", "ambiguous_global_amount"
+    return "", "invalid_global_amount"
+
+
 def parse_brl_money(value: Any) -> str:
-    raw = _clean_spaces(value)
-    if not raw:
-        return ""
-    match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\s*\d{2}|\d+,\s*\d{2}|\d+(?:\.\d{2})?)", raw, flags=re.IGNORECASE)
-    if not match:
-        match = re.search(r"\b(\d{1,3}(?:\.\d{3})+,\s*\d{2}|\d+,\s*\d{2})\b", raw)
-    if not match:
-        return ""
-    number = match.group(1).replace(" ", "")
-    if "," in number:
-        number = number.replace(".", "").replace(",", ".")
-    try:
-        return f"{Decimal(number):.2f}"
-    except (InvalidOperation, ValueError):
-        return ""
+    raw = re.sub(r"^valor total de\s+", "", _clean_spaces(value), flags=re.IGNORECASE)
+    return _read_brl_amount(raw)[0]
+
+
+def _money_candidate(
+    label: str, body: str, rule: str, *, coordinates: tuple[int, int, int] | None = None,
+) -> ExtractedField | None:
+    amount = re.sub(r"^\d+(?:\.\d+)*[.)]\s+", "", body) if rule == "section" else body
+    value, warning = _read_brl_amount(amount)
+    if not value and not warning:
+        return None
+    table, row, column = coordinates or ("", "", "")
+    return ExtractedField(
+        value=value,
+        raw_value=f"{label} | {body}",
+        source=f"snapshot.tables[{table}]" if coordinates else "snapshot.text",
+        rule_id=f"ted.money.{rule}",
+        matched_key=label,
+        table_index=table,
+        row_index=row,
+        column_index=column,
+        confidence="high" if value else "low",
+        warning=warning,
+    )
+
+
+def _money_in_text(lines: Sequence[str]) -> Iterable[ExtractedField]:
+    for index, line in enumerate(lines):
+        if _TED_MONEY_HEADING.fullmatch(line) and index + 1 < len(lines):
+            body = lines[index + 1]
+            if index + 2 < len(lines) and _AMOUNT_ALTERNATIVE.match(" " + lines[index + 2]):
+                body += " " + lines[index + 2]
+            # An explicit label in the body is evaluated on its own line.
+            if not _TED_MONEY_INLINE.search(body):
+                candidate = _money_candidate(line, body, "section")
+                if candidate:
+                    yield candidate
+        matches = list(_TED_MONEY_INLINE.finditer(line))
+        for match, following in zip(matches, [*matches[1:], None]):
+            body = line[match.end():following.start() if following else len(line)]
+            candidate = _money_candidate(match[0].strip(), body, "labeled")
+            if candidate:
+                yield candidate
+
+
+def _money_in_tables(snapshot: Dict[str, Any]) -> Iterable[ExtractedField]:
+    for table_index, table in enumerate(snapshot.get("tables", []) or [], start=1):
+        rows = _table_rows(table)
+        for row_index, row in enumerate(rows, start=1):
+            for column, cell in enumerate(row, start=1):
+                coordinates = (table_index, row_index, column)
+                for candidate in _money_in_text((cell,)):
+                    yield replace(
+                        candidate, source=f"snapshot.tables[{table_index}]",
+                        table_index=table_index, row_index=row_index, column_index=column,
+                    )
+                if not _TED_MONEY_HEADING.fullmatch(cell):
+                    continue
+                if column < len(row):
+                    candidate = _money_candidate(
+                        cell, row[column], "section", coordinates=(table_index, row_index, column + 1),
+                    )
+                    if candidate:
+                        yield candidate
+                        continue
+                if row_index < len(rows) and column <= len(rows[row_index]):
+                    body = rows[row_index][column - 1]
+                    if not _TED_MONEY_INLINE.search(body):
+                        candidate = _money_candidate(
+                            cell, body, "section", coordinates=(table_index, row_index + 1, column),
+                        )
+                        if candidate:
+                            yield candidate
+
+
+def _legacy_form_totals(lines: Sequence[str]) -> Iterable[ExtractedField]:
+    """Pair the budget and the complete disbursement total on column-linearized forms."""
+    budget_start = None
+    numbered = r"(?:(?:\d|/)+\.\s*)?"
+    for index, line in enumerate(lines):
+        heading = _norm(line)
+        if re.fullmatch(numbered + r"previsao orcamentaria", heading):
+            budget_start = index
+        if not re.fullmatch(r"cronograma de desembolso(?: \(em r\$\s*1,00\))?", heading) or budget_start is None:
+            continue
+        budget = lines[budget_start + 1:index]
+        budget_start = None
+        if len(budget) < 3 or not re.fullmatch(numbered + r"total", _norm(budget[-1])):
+            continue
+        if not re.fullmatch(numbered + r"valor \(em r[\$*]\)?", _norm(budget[-3])):
+            continue
+        budget_total = _money_candidate(f"{budget[-3]} | {budget[-1]}", budget[-2], "budget_total")
+        if budget_total is None:
+            continue
+        parcels = 0
+        for slot in range(index + 1, len(lines) - 2):
+            marker = _norm(lines[slot])
+            if re.fullmatch(r"parcela\s*[\d?s]+", marker):
+                parcels += 1
+            if re.fullmatch(numbered + r"total", marker) and re.fullmatch(numbered + r"valor", _norm(lines[slot + 1])):
+                # The TOTAL label follows the parcel labels. Its value is the
+                # last entry in a column with one row per parcel plus the total.
+                amounts = lines[slot + 2:slot + 3 + parcels]
+                next_slot = slot + 3 + parcels
+                if (parcels and len(amounts) == parcels + 1
+                        and all(re.fullmatch(r"\d[\d., )]*", amount) for amount in amounts)
+                        and (next_slot == len(lines) or not re.fullmatch(r"\d[\d., )]*", lines[next_slot]))):
+                    schedule_total = _money_candidate(
+                        f"{line} | {lines[slot]} | {lines[slot + 1]}", amounts[-1], "schedule_total",
+                    )
+                    if schedule_total:
+                        yield budget_total
+                        yield schedule_total
+                        break
+                yield replace(budget_total, value="", confidence="low", warning="ambiguous_global_amount")
+                break
+            if re.match(numbered + r"(?:prazo|relacao entre as partes|obrigacoes)\b", marker):
+                yield replace(budget_total, value="", confidence="low", warning="ambiguous_global_amount")
+                break
+        else:
+            yield replace(budget_total, value="", confidence="low", warning="ambiguous_global_amount")
 
 
 def _extract_money(snapshot: Dict[str, Any], text: str) -> ExtractedField:
-    table_field = _section_from_tables(snapshot, ["valor", "ted"], heading_only=True)
-    for preferred in (
-        r"valor\s+total\s+(?:atribu[ií]do\s+a\s+este\s+TED\s+[ée]\s+de|de)\s+(R\$\s*[\d\.\s]+,\s*\d{2})",
-        r"valor\s+global\s+(?:do\s+TED\s+)?(?:[ée]\s+de|de)?\s*(R\$\s*[\d\.\s]+,\s*\d{2})",
-    ):
-        match = re.search(preferred, text, flags=re.IGNORECASE)
-        if match:
-            value = parse_brl_money(match.group(1))
-            if value:
-                return ExtractedField(value=value, raw_value=_clean_spaces(match.group(0)), source="snapshot.text", rule_id="ted.money.total_text")
-    for candidate in (table_field.raw_value, text):
-        value = parse_brl_money(candidate)
-        if value:
-            source = table_field.source if candidate == table_field.raw_value and table_field.raw_value else "snapshot.text"
-            return ExtractedField(value=value, raw_value=_clean_spaces(candidate), source=source, rule_id="ted.money.brl")
-    return ExtractedField(rule_id="ted.money.brl")
+    lines = [line for raw in text.splitlines() if (line := _clean_spaces(raw))]
+    candidates = [*_money_in_text(lines), *_money_in_tables(snapshot), *_legacy_form_totals(lines)]
+    if not candidates:
+        return ExtractedField(rule_id="ted.money.no_global_evidence")
+    values = {candidate.value for candidate in candidates if candidate.value}
+    warnings = {candidate.warning for candidate in candidates}
+    evidences = tuple(vars(candidate) for candidate in candidates)
+    if len(values) > 1:
+        warning = "conflicting_global_amounts"
+    elif "ambiguous_global_amount" in warnings:
+        warning = "ambiguous_global_amount"
+    elif "invalid_global_amount" in warnings:
+        warning = "invalid_global_amount"
+    else:
+        return replace(candidates[0], candidate_evidences=evidences)
+    return replace(candidates[0], value="", rule_id="ted.money.unresolved", confidence="low",
+                   warning=warning, candidate_evidences=evidences)
 
 
 def _date_from_month_year(raw: str, *, end_of_month: bool = False) -> str:
@@ -1000,6 +1169,8 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path | str) -> t
             notes.append(f"{name}:{fields[name].warning}")
     if fields["numero_ted"].warning:
         notes.append(f"numero_ano:{fields['numero_ted'].warning}")
+    if fields["valor_global"].warning:
+        notes.append(f"valor_global:{fields['valor_global'].warning}")
 
     row: Dict[str, Any] = {
         "processo": _clean_spaces(payload.get("processo", "")),
@@ -1090,11 +1261,57 @@ def _ted_source_kind(field_name: str, diagnostic: Dict[str, Any]) -> SourceKind 
 def _ted_field_state(diagnostic: Dict[str, Any]) -> FieldState:
     if diagnostic.get("value") is not None and _clean_spaces(diagnostic.get("value", "")):
         return FieldState.PRESENT
-    if _clean_spaces(diagnostic.get("warning", "")) in {
-        "ambiguous_unit_candidates", "ambiguous_ted_identity_candidates"
-    }:
+    warning = _clean_spaces(diagnostic.get("warning", ""))
+    if warning in _MONEY_DIAGNOSTICS:
+        return _MONEY_DIAGNOSTICS[warning][1]
+    if warning in {"ambiguous_unit_candidates", "ambiguous_ted_identity_candidates"}:
         return FieldState.CONFLICT
     return FieldState.NOT_EVALUATED
+
+
+def build_ted_field_result(
+    diagnostic: Dict[str, Any],
+    identity: DocumentIdentity,
+    *,
+    source_path: str | Path | None = None,
+    policy_state: FieldState = FieldState.NOT_EVALUATED,
+) -> FieldResult:
+    field_name = _clean_spaces(diagnostic["field_name"])
+    state = _ted_field_state(diagnostic)
+    if state is FieldState.NOT_EVALUATED:
+        state = policy_state
+    evidence_items: List[FieldEvidence] = []
+    if state in {FieldState.PRESENT, FieldState.CONFLICT, FieldState.UNRESOLVED}:
+        for item in diagnostic.get("candidate_evidences") or (diagnostic,):
+            source_kind = _ted_source_kind(field_name, item)
+            if source_kind is None:
+                continue
+            table_index = _diagnostic_index(item.get("table_index"))
+            row_index = _diagnostic_index(item.get("row_index"))
+            column_index = _diagnostic_index(item.get("column_index"))
+            has_structural_location = any(value is not None for value in (table_index, row_index, column_index))
+            location = None
+            if has_structural_location or (field_name == "valor_global" and source_path):
+                location = EvidenceLocation(
+                    source_path=str(source_path) if source_path else None,
+                    table_index=table_index,
+                    row_index=row_index,
+                    column_index=column_index,
+                )
+            evidence_items.append(FieldEvidence(
+                field_name=field_name,
+                source_kind=source_kind,
+                source_document=identity if source_kind is SourceKind.DOCUMENT else None,
+                rule_id=_clean_spaces(item.get("rule_id", "")) or None,
+                location=location,
+                raw_evidence=_clean_spaces(item.get("raw_value", "")) or None,
+            ))
+    return FieldResult(
+        field_name=field_name,
+        state=state,
+        value=diagnostic.get("value") if state is FieldState.PRESENT else None,
+        evidences=tuple(evidence_items),
+    )
 
 
 def _classify_ted_payload(payload: Dict[str, Any]) -> TedClassification:
@@ -1125,48 +1342,8 @@ def build_ted_v2_record(
         field_name = _clean_spaces(diagnostic.get("field_name", ""))
         if not field_name:
             continue
-        state = _ted_field_state(diagnostic)
-        if state is not FieldState.CONFLICT and field_name in policy_results:
-            state = policy_results[field_name][1]
-        evidences: Tuple[FieldEvidence, ...] = ()
-        evidence_diagnostics = diagnostic.get("candidate_evidences") or (diagnostic,)
-        if state in {FieldState.PRESENT, FieldState.CONFLICT}:
-            evidence_items: List[FieldEvidence] = []
-            for evidence_diagnostic in evidence_diagnostics:
-                source_kind = _ted_source_kind(field_name, evidence_diagnostic)
-                if source_kind is None:
-                    continue
-                table_index = _diagnostic_index(evidence_diagnostic.get("table_index"))
-                row_index = _diagnostic_index(evidence_diagnostic.get("row_index"))
-                column_index = _diagnostic_index(evidence_diagnostic.get("column_index"))
-                has_structural_location = any(value is not None for value in (table_index, row_index, column_index))
-                location = (
-                    EvidenceLocation(
-                        source_path=str(source_path) if source_path else None,
-                        table_index=table_index,
-                        row_index=row_index,
-                        column_index=column_index,
-                    )
-                    if has_structural_location
-                    else None
-                )
-                evidence_items.append(FieldEvidence(
-                    field_name=field_name,
-                    source_kind=source_kind,
-                    source_document=identity if source_kind is SourceKind.DOCUMENT else None,
-                    rule_id=_clean_spaces(evidence_diagnostic.get("rule_id", "")) or None,
-                    location=location,
-                    raw_evidence=_clean_spaces(evidence_diagnostic.get("raw_value", "")) or None,
-                ))
-            evidences = tuple(evidence_items)
-        field_results.append(
-            FieldResult(
-                field_name=field_name,
-                state=state,
-                value=diagnostic.get("value") if state is FieldState.PRESENT else None,
-                evidences=evidences,
-            )
-        )
+        policy_state = policy_results[field_name][1] if field_name in policy_results else FieldState.NOT_EVALUATED
+        field_results.append(build_ted_field_result(diagnostic, identity, source_path=source_path, policy_state=policy_state))
 
     adapted = adapt_legacy_record(
         {

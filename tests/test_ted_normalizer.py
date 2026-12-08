@@ -36,6 +36,141 @@ class TEDNormalizerTests(unittest.TestCase):
         self.assertEqual(parse_brl_money("valor total de R$ 2.500.000,00"), "2500000.00")
         self.assertEqual(parse_brl_money("130.000,00"), "130000.00")
 
+    def test_legacy_form_uses_the_budget_and_labeled_schedule_total(self) -> None:
+        text = (
+            "PREVISÃO ORÇAMENTÁRIA\nVALOR (EM R*\n2.578.900,50\nTOTAL\n"
+            "CRONOGRAMA DE DESEMBOLSO (EM R$ 1,00)\nPARCELA 1\nPARCELA 2\n"
+            "1. TOTAL\n2. VALOR\n247.250,00\n2.331.650.50\n2.578.900,50\n"
+            "3. PRAZO PARA O CUMPRIMENTO DO OBJETO"
+        )
+        row, diagnostics = self._normalize_tables([], text=text)
+        self.assertEqual(row["valor_global"], "2578900.50")
+        diagnostic = next(item for item in diagnostics if item["field_name"] == "valor_global")
+        self.assertEqual(
+            {item["rule_id"] for item in diagnostic["candidate_evidences"]},
+            {"ted.money.budget_total", "ted.money.schedule_total"},
+        )
+        conflicting_schedule = text.replace("2.578.900,50\n3.", "2.578.901,50\n3.")
+        row, diagnostics = self._normalize_tables([], text=conflicting_schedule)
+        self.assertEqual(row["valor_global"], "")
+        self.assertEqual(next(d["status"] for d in diagnostics if d["field_name"] == "valor_global"), "conflict")
+        incomplete_schedule = text.replace("PARCELA 2\n", "")
+        row, diagnostics = self._normalize_tables([], text=incomplete_schedule)
+        self.assertEqual(row["valor_global"], "")
+        self.assertEqual(next(d["status"] for d in diagnostics if d["field_name"] == "valor_global"), "ambiguous")
+
+    def _monetary_result(self, body: str, tables: list[dict] | None = None) -> tuple[dict, dict, dict]:
+        payload = {
+            "processo": "00000.000000/2026-00",
+            "collection": {"document_id": "100", "candidate_id": "200"},
+            "snapshot": {
+                "text": "TERMO DE EXECUÇÃO DESCENTRALIZADA 1/2026\nOBJETO: execução do projeto de teste.\n" + body,
+                "tables": tables or [],
+            },
+        }
+        path = "candidates/fixture_ted.json"
+        row, diagnostics = build_normalized_record(payload, path)
+        v2 = build_ted_v2_record(row, payload, diagnostics, source_path=path)
+        diagnostic = next(d for d in diagnostics if d["field_name"] == "valor_global")
+        field = next(f for f in v2["fields"] if f["field_name"] == "valor_global")
+        return row, diagnostic, field
+
+    def test_monetary_amounts_preserve_zero_and_exact_cents_in_both_contracts(self) -> None:
+        for raw, expected in (
+            ("R$ 3.587.600,00", "3587600.00"),
+            ("3.587.600,00", "3587600.00"),
+            ("R$ 1.250,50", "1250.50"),
+            ("1250,50", "1250.50"),
+            ("R$ 0,00", "0.00"),
+            ("R$ 9.007.199.254.740.993,01", "9007199254740993.01"),
+        ):
+            with self.subTest(raw=raw):
+                row, diagnostic, field = self._monetary_result("Valor global: " + raw)
+                self.assertEqual((row["valor_global"], diagnostic["status"]), (expected, "extracted"))
+                self.assertEqual((field["state"], field["value"]), ("PRESENT", expected))
+
+    def test_absence_and_nonmonetary_numbers_do_not_create_a_global_value(self) -> None:
+        for body, expected in (
+            ("", ("missing", "ABSENT")),
+            ("Cláusula 6.1. Registra-se o exercício de 2026.", ("missing", "ABSENT")),
+            ("Valor global: 6.1. Conforme estipulado em cláusula.", ("invalid", "UNRESOLVED")),
+            ("Valor global: 2026", ("ambiguous", "UNRESOLVED")),
+            ("Valor global: 00000.001250/2026-01", ("invalid", "UNRESOLVED")),
+            ("Valor global: 12,30 %", ("invalid", "UNRESOLVED")),
+            ("Valor global: 100 unidades", ("invalid", "UNRESOLVED")),
+            ("Cronograma (EM R$ 1,00). Parcela 1: R$ 100,00. Parcela 2: R$ 200,00.", ("missing", "ABSENT")),
+        ):
+            with self.subTest(body=body):
+                row, diagnostic, field = self._monetary_result(body)
+                self.assertEqual((diagnostic["status"], field["state"]), expected)
+                self.assertEqual((row["valor_global"], field["value"]), ("", None))
+
+    def test_only_the_global_concept_competes_with_the_global_amount(self) -> None:
+        text = (
+            "Contrapartida: R$ 9.900,00.\nValor unitário: R$ 19,00.\n"
+            "Valor da primeira parcela: R$ 324,00.\nValor global do TED: R$ 987,65.\n"
+            "Custo indireto: R$ 34,00.\nValor total de R$ 73,00 na tabela de insumos."
+        )
+        row, diagnostic, field = self._monetary_result(text)
+        self.assertEqual((row["valor_global"], field["value"]), ("987.65", "987.65"))
+        self.assertEqual(len(diagnostic["candidate_evidences"]), 1)
+
+        row, _, field = self._monetary_result("O valor global do TED é de\n987,65 reais.")
+        self.assertEqual((row["valor_global"], field["value"]), ("987.65", "987.65"))
+
+    def test_global_table_cell_keeps_its_coordinates_and_document_reference(self) -> None:
+        for rows, row_index, column_index in (
+            ([["Valor global", "1234,97"], ["Custo indireto", "50,00"]], 1, 2),
+            ([["Parcela", "Valor do TED"], ["100,00", "1234,97"]], 2, 2),
+            ([["6. VALOR DO TED"], ["6.1. R$ 1234,97"], ["Parcela R$ 100,00"]], 2, 1),
+        ):
+            with self.subTest(rows=rows):
+                row, diagnostic, field = self._monetary_result("", [{"rows": rows}])
+                self.assertEqual((row["valor_global"], field["value"]), ("1234.97", "1234.97"))
+                self.assertEqual(diagnostic["source"], "snapshot.tables[1]")
+                evidence, = field["evidences"]
+                location = evidence["location"]
+                self.assertEqual((location["table_index"], location["row_index"], location["column_index"]),
+                                 (1, row_index, column_index))
+                self.assertEqual(location["source_path"], "candidates/fixture_ted.json")
+                self.assertEqual(evidence["source_document"]["document_id"], "100")
+                self.assertEqual(evidence["source_document"]["candidate_id"], "200")
+
+    def test_text_and_table_agree_or_preserve_a_conflict_with_both_sources(self) -> None:
+        for cell, status, state, value in (
+            ("1.200,00", "extracted", "PRESENT", "1200.00"),
+            ("2.400,00", "conflict", "CONFLICT", None),
+        ):
+            with self.subTest(cell=cell):
+                row, diagnostic, field = self._monetary_result(
+                    "O valor global do TED é de R$ 1.200,00.",
+                    [{"rows": [["Valor global", cell]]}],
+                )
+                self.assertEqual(row["valor_global"], value or "")
+                self.assertEqual((diagnostic["status"], field["state"], field["value"]), (status, state, value))
+                self.assertEqual(
+                    {evidence["location"]["table_index"] for evidence in field["evidences"]}, {None, 1},
+                )
+
+    def test_indeterminate_and_malformed_amounts_keep_distinct_diagnostics(self) -> None:
+        for body, status in (
+            ("Valor global: R$ 1.234", "ambiguous"),
+            ("Valor global: R$ 1.234,56 ou R$ 2.345,67", "ambiguous"),
+            ("Valor global: R$ 2 milhões", "ambiguous"),
+            ("Valor do TED\nR$ 1.234,56\nou R$ 2.345,67", "ambiguous"),
+            ("Valor global: quinhentos reais", "ambiguous"),
+            ("Valor global: R$ 1.234,567", "invalid"),
+            ("Valor global: R$ 1.234,,56", "invalid"),
+            ("Valor global: R$ 1 234,56", "invalid"),
+            ("Valor global: R$ -1234,56", "invalid"),
+        ):
+            with self.subTest(body=body):
+                row, diagnostic, field = self._monetary_result(body)
+                self.assertEqual(row["valor_global"], "")
+                self.assertEqual(diagnostic["status"], status)
+                self.assertEqual((field["state"], field["value"]), ("UNRESOLVED", None))
+                self.assertTrue(field["evidences"])
+
     def test_document_heading_extracts_number_and_year_before_referenced_ted(self) -> None:
         row, diagnostics = self._normalize_tables([], text=(
             "TERMO DE EXECUCAO DESCENTRALIZADA (TED) nº 1/2026 - ORGAO A/ORGAO B\n"

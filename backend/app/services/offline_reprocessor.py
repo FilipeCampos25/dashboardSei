@@ -297,9 +297,6 @@ def _normalizer(family: str) -> Callable[[Mapping[str, Any], Path], Mapping[str,
     if family == "pt":
         from app.services.pt_normalizer import build_normalized_record
         return lambda payload, path: build_normalized_record(dict(payload), {}, path)
-    if family == "ted":
-        from app.services.ted_normalizer import build_normalized_record
-        return lambda payload, path: build_normalized_record(dict(payload), path)[0]
     if family == "administrative":
         from app.services.documento_administrativo_normalizer import build_normalized_record
         return lambda payload, path: build_normalized_record(dict(payload), path)
@@ -374,8 +371,16 @@ def reprocess_snapshot(
     snapshot = payload.get("snapshot")
     issue = snapshot_content_issue(snapshot) if isinstance(snapshot, dict) else ""
     is_interface_capture = issue in {"SEARCH_PAGE", "NAVIGATION_PAGE", "LOADING_PLACEHOLDER"}
+    ted_diagnostics = []
     try:
-        legacy_record = {} if is_interface_capture else _normalizer(resolved_family)(payload, source_path)
+        if is_interface_capture:
+            legacy_record = {}
+        elif resolved_family == "ted":
+            from app.services.ted_normalizer import build_normalized_record
+
+            legacy_record, ted_diagnostics = build_normalized_record(dict(payload), source_path)
+        else:
+            legacy_record = _normalizer(resolved_family)(payload, source_path)
     except Exception as exc:
         return ReprocessResult(
             source_path, "failed", family=resolved_family, stage="normalization",
@@ -413,6 +418,24 @@ def reprocess_snapshot(
                 field_names=_FAMILY_FIELDS[resolved_family],
                 artifact_root=source_root,
             )
+            if resolved_family == "ted":
+                from app.services.ted_field_policy import apply_ted_field_policy
+                from app.services.ted_normalizer import _classify_ted_payload, build_ted_field_result
+
+                relative_path = source_path.relative_to(source_root).as_posix()
+                diagnostic = next(item for item in ted_diagnostics if item["field_name"] == "valor_global")
+                diagnostic = {**diagnostic, "json_path": relative_path}
+                function = _classify_ted_payload(dict(payload)).resolved_function
+                _, policy_state = apply_ted_field_policy(function, [diagnostic])["valor_global"]
+                money = build_ted_field_result(
+                    diagnostic, DocumentIdentity.from_dict(recovered["identity"]),
+                    source_path=relative_path, policy_state=policy_state,
+                )
+                record_v2["fields"] = [
+                    money.to_dict() if field["field_name"] == "valor_global" else field
+                    for field in record_v2["fields"]
+                ]
+                record_v2["ted_field_diagnostics"] = [diagnostic]
         record_v2["identity"] = recovered["identity"]
         record_v2["acquisition_state"] = recovered["acquisition_state"]
         record_v2["backfill_metadata"] = backfill_metadata
