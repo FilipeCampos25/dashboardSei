@@ -205,6 +205,50 @@ class TEDNormalizerTests(unittest.TestCase):
         self.assertEqual((title_only["numero_ted"], title_only["ano_ted"]), ("1", "2026"))
         self.assertEqual(title_only["publication_status"], "retained_silver")
 
+    def test_explicit_ted_number_formats_and_independent_absence(self) -> None:
+        for heading, expected in (
+            ("TED Nº 005/2024", ("005", "2024")),
+            ("Termo de Execução Descentralizada nº 05 de 2024", ("05", "2024")),
+            ("Termo de Execução Descentralizada nº 12/ORG/2024", ("12", "2024")),
+            ("TED nº 005", ("005", "")),
+            ("TED nº", ("", "")),
+            ("TED nº 12345.000678/2020-90", ("", "")),
+            ("Ofício nº 8/2020 menciona o TED nº 1/2020", ("", "")),
+            ("Portaria nº 77/2019", ("", "")),
+        ):
+            with self.subTest(heading=heading):
+                row, diagnostics = build_normalized_record({
+                    "processo": "12345.000678/2020-90",
+                    "snapshot": {"text": heading + "\nOBJETO:\nTED nº 99/2023\nPortaria nº 45/2019"},
+                }, "synthetic_ted.json")
+                self.assertEqual((row["numero_ted"], row["ano_ted"]), expected)
+                if expected[0]:
+                    diagnostic = next(field for field in diagnostics if field["field_name"] == "numero_ted")
+                    self.assertEqual(diagnostic["raw_value"], heading)
+
+    def test_ted_number_and_year_from_separate_cells_keep_their_own_locations(self) -> None:
+        payload = {"snapshot": {"tables": [{"rows": [["Número do TED", "Ano"], ["005", "2024"]]}]}}
+        row, diagnostics = build_normalized_record(payload, "synthetic_ted.json")
+        v2 = build_ted_v2_record(row, payload, diagnostics, source_path="synthetic_ted.json")
+        fields = {field["field_name"]: field for field in v2["fields"]}
+        for number, name, value in ((1, "numero_ted", "005"), (2, "ano_ted", "2024")):
+            self.assertEqual(fields[name]["value"], value)
+            location = fields[name]["evidences"][0]["location"]
+            self.assertEqual((location["table_index"], location["row_index"], location["column_index"]), (1, 2, number))
+
+        payload["snapshot"]["tables"][0]["rows"][1][0] = ""
+        row, _ = build_normalized_record(payload, "synthetic_ted.json")
+        self.assertEqual((row["numero_ted"], row["ano_ted"]), ("", "2024"))
+
+    def test_document_number_overrides_conflicting_title_and_preserves_evidence(self) -> None:
+        row, diagnostics = build_normalized_record({"snapshot": {
+            "title": "TED nº 009/2025", "text": "TED nº 005/2024\nOBJETO: Entrega institucional.",
+        }}, "synthetic_ted.json")
+        self.assertEqual((row["numero_ted"], row["ano_ted"]), ("005", "2024"))
+        field = next(item for item in diagnostics if item["field_name"] == "numero_ted")
+        self.assertEqual(field["warning"], "ted_title_disagrees")
+        self.assertEqual({item["source"] for item in field["candidate_evidences"]}, {"snapshot.text", "snapshot.title"})
+
     def test_equally_plausible_identity_pairs_abstain_and_partial_pair_is_not_fabricated(self) -> None:
         ambiguous, diagnostics = self._normalize_tables([], text=(
             "TED nº 1/2026\nTERMO DE EXECUCAO DESCENTRALIZADA nº 2/2025\nOBJETO: entrega."
@@ -354,6 +398,40 @@ class TEDNormalizerTests(unittest.TestCase):
         unit_diagnostics = {item["field_name"]: item for item in diagnostics if item["field_name"].startswith("unidade_")}
         self.assertEqual(unit_diagnostics["unidade_descentralizadora"]["rule_id"], "ted.unit.entity_name.horizontal")
         self.assertEqual(unit_diagnostics["unidade_descentralizada"]["rule_id"], "ted.unit.entity_name.vertical")
+
+    def test_ted_unit_roles_survive_inverted_blocks_and_distinct_ug_codes(self) -> None:
+        rows = [
+            ["DADOS CADASTRAIS DA UNIDADE DESCENTRALIZADA"],
+            ["a) Unidade Descentralizada e Responsável Departamento Beta - DB/Órgão X Nome da autoridade: Pessoa A"],
+            ["UG recebedora: 123456/00001 - Coordenação Geral de Apoio/Órgão X"],
+            ["DADOS CADASTRAIS DA UNIDADE DESCENTRALIZADORA"],
+            ["a) Unidade Descentralizadora e Responsável Coordenação Alfa - CA/Órgão X Nome da autoridade: Pessoa B"],
+            ["UG descentralizadora: 123457/00002"],
+        ]
+        row, _ = self._normalize_tables([{"rows": rows}])
+        self.assertEqual(row["unidade_descentralizada"], "Departamento Beta - DB/Órgão X")
+        self.assertEqual(row["unidade_descentralizadora"], "Coordenação Alfa - CA/Órgão X")
+        del rows[1]
+        del rows[3]
+        row, diagnostics = self._normalize_tables([{"rows": rows}])
+        self.assertEqual(row["unidade_descentralizada"], "Coordenação Geral de Apoio/Órgão X")
+        self.assertEqual(row["unidade_descentralizadora"], "")
+        unit = next(item for item in diagnostics if item["field_name"] == "unidade_descentralizada")
+        self.assertIn("123456/00001", unit["raw_value"])
+
+    def test_legacy_form_uses_razao_social_for_the_explicit_roles(self) -> None:
+        row, diagnostics = self._normalize_tables([], text=(
+            "TERMO DE EXECUÇÃO DESCENTRALIZADA N°\nDADOS DA UNIDADE RECEBEDORA\n"
+            "1. CÓD. UNID. GESTORA 2. CÓD. GESTÃO\n123456 00001\n3. CNP J 4. RAZÃO SOCIAL\n"
+            "00.000.000/0001-01 Instituto Beta - IB\nNome do representante: Pessoa A\n"
+            "DADOS DA UNIDADE REPASSADORA\n32. CNPJ 33. RAZÃO SOCIAL\n"
+            "00000000/0001-02 Ministério Alfa - MA\nNome do representante: Pessoa B"
+        ))
+        self.assertEqual((row["unidade_descentralizadora"], row["unidade_descentralizada"]),
+                         ("Ministério Alfa - MA", "Instituto Beta - IB"))
+        unit = next(item for item in diagnostics if item["field_name"] == "unidade_descentralizada")
+        self.assertEqual(unit["raw_value"], "00.000.000/0001-01 Instituto Beta - IB")
+        self.assertEqual((row["numero_ted"], row["ano_ted"]), ("", ""))
 
     def test_concatenated_units_and_ug_aliases_stop_before_people_and_admin_units(self) -> None:
         row, _ = self._normalize_tables([{"rows": [

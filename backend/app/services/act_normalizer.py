@@ -1113,9 +1113,11 @@ def _collect_numero_from_source(
     if not prepared:
         return evidences
     chunks = prepared.splitlines() if contextual else [prepared]
-    direct_pattern = rf"{ACT_NUMBER_MARKER_PATTERN}\s*(?:{ACT_NUMBER_LABEL_PATTERN})?\s*[:.\-]?\s*({ACT_NUMBER_VALUE_PATTERN})"
-    contextual_pattern = rf"{ACT_NUMBER_MARKER_PATTERN}.{{0,160}}?{ACT_NUMBER_LABEL_PATTERN}\s*[:.\-]?\s*({ACT_NUMBER_VALUE_PATTERN})"
-    placeholder_pattern = rf"{ACT_NUMBER_MARKER_PATTERN}\s*(?:{ACT_NUMBER_LABEL_PATTERN})?\s*[:.\-]?\s*((?:x+[/.-]?x+|x+/20xx|s\s*/\s*n(?:umero|o)?))"
+    marker = rf"^(?:(?:sei(?:/[^ ]+)?\s+-\s+(?:\d+\s+-\s+)?)|outros\s+)?{ACT_NUMBER_MARKER_PATTERN}"
+    number = rf"({ACT_NUMBER_VALUE_PATTERN})(?![\w/-]|\.\d)"
+    direct_pattern = rf"{marker}\s*(?:{ACT_NUMBER_LABEL_PATTERN})?\s*[:.\-]?\s*{number}"
+    contextual_pattern = rf"{marker}\s*/\s*(?!processo\b)[^();:]{{1,160}}?{ACT_NUMBER_LABEL_PATTERN}\s*[:.\-]?\s*{number}"
+    placeholder_pattern = rf"{marker}\s*(?:{ACT_NUMBER_LABEL_PATTERN})?\s*[:.\-]?\s*((?:x+/20xx|x+[/.-]?x+|s\s*/\s*n(?:umero|o)?))"
     for chunk in chunks:
         normalized = _normalize_text(chunk)
         if not normalized:
@@ -1147,7 +1149,7 @@ def _extract_numero_acordo(snapshot: Dict[str, Any], collection: Dict[str, Any])
     evidences: List[Dict[str, Any]] = []
     evidences.extend(
         _collect_numero_from_source(
-            _trim_noise(str(snapshot.get("text", "") or ""))[:HEADER_SCAN_CHARS],
+            _extract_preamble(_trim_noise(str(snapshot.get("text", "") or "")))[:HEADER_SCAN_CHARS],
             source_type=SOURCE_DOCUMENT_TEXT,
             confidence=CONFIDENCE_HIGH,
             priority=300,
@@ -1179,6 +1181,12 @@ def _extract_numero_acordo(snapshot: Dict[str, Any], collection: Dict[str, Any])
     chosen = max(valid, key=lambda item: int(item["priority"]))
     chosen_key = _numero_comparison_key(chosen["value"])
     conflicts = [item for item in valid if _numero_comparison_key(item["value"]) != chosen_key]
+    if any(item["priority"] == chosen["priority"] for item in conflicts):
+        return {
+            "value": "", "field_source": "act.numero.conflict", "source_type": SOURCE_MISSING,
+            "confidence": CONFIDENCE_LOW, "evidence": "", "warning": "numero_acordo_conflict: same_priority",
+            "evidences": evidences, "state": FieldState.CONFLICT.value,
+        }
     warning = ""
     if conflicts:
         details = ", ".join(f"{item['source_type']}={item['value']}" for item in conflicts)
@@ -1524,6 +1532,7 @@ def _split_orgao_candidate(value: str) -> Dict[str, str]:
     )
     if split:
         intermediary = _clean_party_candidate(split.group(1))
+        prepared = prepared[:split.start()].rstrip(" ,")
     cleaned = _clean_party_candidate(prepared)
     name = cleaned
     sigla = ""
@@ -1544,19 +1553,29 @@ def _split_orgao_candidate(value: str) -> Dict[str, str]:
     }
 
 
-def _extract_orgao_intermediario(snapshot: Dict[str, Any]) -> str:
+def _extract_orgao_intermediario(snapshot: Dict[str, Any], counterparty_name: str) -> str:
     preamble = _extract_preamble(str(snapshot.get("text", "") or ""))
-    if not preamble:
+    if not preamble or not counterparty_name:
         return ""
-    match = re.search(
-        r"\bpor\s+(?:interm[eé]dio|meio)\s+d[aoe]\s+(.+?)(?:,\s+para os fins que especifica|,\s+doravante|,\s+neste ato|\.|\n|$)",
-        _prepare_text(preamble),
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
-        return ""
-    candidate = _clean_party_candidate(match.group(1))
-    return "" if _looks_like_internal_orgao(candidate) else candidate
+    party = re.escape(counterparty_name)
+    # Work within each qualification paragraph so an intermediate body remains attached to its own party.
+    candidates = {}
+    qualifications = {}
+    for paragraph in re.split(r"\n\s*\n", _prepare_text(preamble)):
+        line = _clean_spaces(paragraph)
+        match = re.search(
+            rf"\b{party}(?:\s*(?:\([^)]*\)|[-–—]\s*[A-Z0-9]{{2,}}))?\s*,?\s+"
+            r"por\s+(?:interm[eé]dio|meio)\s+d[aoe]\s+(.+?)(?=,|;|\.\s|$)",
+            line, flags=re.IGNORECASE,
+        )
+        if match:
+            candidate = _split_orgao_candidate(match[1])["orgao_convenente"]
+            if _has_content(candidate, min_alpha=4) and not _looks_like_internal_orgao(candidate):
+                candidates.setdefault(_party_key(candidate), candidate)
+                if re.match(rf"^(?:(?:a|o|as|os)\s+)?{party}\b", line, re.IGNORECASE):
+                    qualifications.setdefault(_party_key(candidate), candidate)
+    candidates = qualifications or candidates
+    return next(iter(candidates.values())) if len(candidates) == 1 else ""
 
 
 def _extract_orgao_convenente_legacy(snapshot: Dict[str, Any]) -> Tuple[str, str]:
@@ -1587,9 +1606,9 @@ def _extract_orgao_convenente_legacy(snapshot: Dict[str, Any]) -> Tuple[str, str
             match = re.search(pattern, snippet, flags=re.IGNORECASE)
             if not match:
                 continue
-            candidate = _clean_party_candidate(match.group(1))
+            candidate = _split_orgao_candidate(match.group(1))["orgao_convenente"]
             if _has_content(candidate, min_alpha=4) and not _looks_like_internal_orgao(candidate):
-                return (candidate, "preambulo_paragrafo_partes")
+                return (_clean_spaces(match.group(1)), "preambulo_paragrafo_partes")
 
     normalized_preamble = _normalize_text(preamble)
     for pattern in (
@@ -1676,6 +1695,7 @@ def _make_party_candidate(
     return {
         "name": parts.get("orgao_convenente_nome", "") or cleaned,
         "sigla": parts.get("orgao_convenente_sigla", "") or _party_sigla(raw_value),
+        "raw_name": raw_value,
         "normalized_value": cleaned,
         "role": resolved_role,
         "zone": zone,
@@ -1715,13 +1735,26 @@ def _extract_party_candidates(snapshot: Dict[str, Any]) -> Dict[str, Any]:
         add(legacy_value, "participe_direto", "formula_celebratoria", legacy_value, confidence, legacy_source)
 
     opening = _prepare_text(preamble or prepared[:OPENING_SCAN_CHARS])
+    for paragraph in re.split(r"\n\s*\n", opening):
+        qualification = re.match(
+            r"^(?:[AaOo]\s+)?([^,.;]{4,145}\([A-Z0-9]{2,}\)),?\s+por\s+(?:interm[eé]dio|meio)\b",
+            _clean_spaces(paragraph),
+        )
+        if qualification:
+            add(qualification[1], _candidate_role(paragraph), "qualificacao_inicial", qualification[0],
+                CONFIDENCE_HIGH, "act.partes.qualificacao_com_intermediario")
+    internal = re.search(
+        r"\bcentro\s+gestor\s+e\s+operacional\s+do\s+sistema\s+de\s+prote[cç][aã]o\s+da\s+amaz[oôó]nia"
+        r"(?:\s*(?:\(CENSIPAM\)|[-–—]\s*CENSIPAM))?|\bCENSIPAM\b",
+        opening, flags=re.IGNORECASE,
+    )
     opening_normalized = _normalize_text(opening)
-    if "censipam" in opening_normalized or "centro gestor e operacional do sistema de protecao da amazonia" in opening_normalized:
+    if internal:
         add(
-            "Centro Gestor e Operacional do Sistema de Protecao da Amazonia - CENSIPAM",
+            internal[0],
             "parte_interna",
             "qualificacao_inicial",
-            "CENSIPAM",
+            internal[0],
             CONFIDENCE_HIGH,
             "act.partes.interna_censipam",
         )
@@ -1815,17 +1848,18 @@ def _extract_party_candidates(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     for match in institutional_signature.finditer(signature_text):
         add(match.group(1), "participe_direto", "assinaturas", match.group(0), CONFIDENCE_LOW, "act.partes.assinatura_institucional")
 
-    grouped: Dict[str, Dict[str, Any]] = {}
+    grouped: Dict[tuple[str, str], Dict[str, Any]] = {}
     for candidate in candidates:
-        key = _party_key(candidate["normalized_value"])
         sigla = candidate.get("sigla", "").lower()
-        merge_key = sigla or key
+        name = candidate["name"]
+        if sigla:
+            name = re.sub(rf"\s[-–—]\s*{re.escape(sigla)}$", "", name, flags=re.IGNORECASE)
+        key = _party_key(name)
+        merge_key = (key, sigla)
         existing = next(
             (
-                item
-                for item in grouped.values()
-                if _party_key(item["normalized_value"]) == key
-                or (sigla and str(item.get("sigla", "")).lower() == sigla)
+                item for (group_name, acronym), item in grouped.items()
+                if group_name == key and (not sigla or not acronym or acronym == sigla)
             ),
             None,
         )
@@ -1841,7 +1875,7 @@ def _extract_party_candidates(snapshot: Dict[str, Any]) -> Dict[str, Any]:
             _PARTY_CONFIDENCE_SCORE[candidate["confidence"]] > _PARTY_CONFIDENCE_SCORE[existing["confidence"]]
             or (candidate.get("institutional_link") and not existing.get("institutional_link"))
         ):
-            for field in ("name", "sigla", "normalized_value", "role", "zone", "confidence", "source_rule", "institutional_link"):
+            for field in ("name", "sigla", "raw_name", "normalized_value", "role", "zone", "confidence", "source_rule", "institutional_link"):
                 existing[field] = candidate[field]
         existing["signature_confirmation"] = bool(existing.get("signature_confirmation") or candidate.get("signature_confirmation"))
 
@@ -2220,6 +2254,8 @@ def _build_contract_fields(record: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         )
     numero_field["evidence"] = str(record.get("numero_acordo_evidence", "") or "")
     numero_field["evidences"] = record.get("numero_acordo_evidences", []) or []
+    if record.get("_numero_acordo_state"):
+        numero_field["field_state"] = record["_numero_acordo_state"]
     report_result = record.get("_relatorio_encerramento_result", {})
     report_state = report_result.get("state", FieldState.NOT_EVALUATED)
     report_field = make_field(
@@ -2286,6 +2322,7 @@ def _build_contract_fields(record: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         ),
         "orgao_convenente": _field_or_missing(
             value=str(record.get("orgao_convenente", "") or ""),
+            raw_value=(record.get("party_extraction", {}).get("selected_counterparty") or {}).get("raw_name", ""),
             source_type=SOURCE_DOCUMENT_TEXT,
             confidence=CONFIDENCE_HIGH,
             rule_id="act.orgao_convenente.preambulo",
@@ -2392,10 +2429,11 @@ def build_act_v2_record(
     payload: Dict[str, Any],
     *,
     source_path: str | Path | None = None,
+    identity: DocumentIdentity | None = None,
 ) -> Dict[str, Any]:
     """Build additive ACT V2 fields while preserving legacy field values."""
 
-    identity = _act_document_identity(record, payload)
+    identity = identity if identity is not None else _act_document_identity(record, payload)
     contract = record.get("normalization_contract", {})
     legacy_fields = contract.get("fields", {}) if isinstance(contract, dict) else {}
     resolved_source_path = str(source_path) if source_path else None
@@ -2555,6 +2593,7 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
     numero_confidence = CONFIDENCE_LOW
     numero_evidence = ""
     numero_evidences: List[Dict[str, Any]] = []
+    numero_state = ""
     data_publicacao_warning = ""
     party_extraction: Dict[str, Any] = {
         "candidates": [],
@@ -2575,6 +2614,7 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         numero_confidence = str(numero_result.get("confidence", "") or CONFIDENCE_LOW)
         numero_evidence = str(numero_result.get("evidence", "") or "")
         numero_evidences = list(numero_result.get("evidences", []) or [])
+        numero_state = str(numero_result.get("state", ""))
         numero_warning = str(numero_result.get("warning", "") or "")
         signature_dates = _extract_signature_dates(str(snapshot.get("text", "") or ""))
         data_assinatura = max(signature_dates) if signature_dates else ""
@@ -2605,7 +2645,7 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         orgao_convenente = orgao_parts.get("orgao_convenente", "")
         orgao_convenente_nome = orgao_parts.get("orgao_convenente_nome", "")
         orgao_convenente_sigla = orgao_parts.get("orgao_convenente_sigla", "")
-        orgao_intermediario = orgao_parts.get("orgao_intermediario", "") or _extract_orgao_intermediario(snapshot)
+        orgao_intermediario = _extract_orgao_intermediario(snapshot, orgao_convenente_nome)
         objeto, field_source_objeto = _extract_objeto(snapshot)
         gestao_results.update(_extract_gestores(snapshot))
         gestao_results["unidade_responsavel"] = _extract_unidade_responsavel(snapshot)
@@ -2678,6 +2718,7 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         "numero_acordo_confidence": numero_confidence,
         "numero_acordo_evidence": numero_evidence,
         "numero_acordo_evidences": numero_evidences,
+        "_numero_acordo_state": numero_state,
         "numero_acordo_warning": numero_warning,
         "field_source_objeto": field_source_objeto,
         "field_source_vigencia": field_source_vigencia,

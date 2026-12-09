@@ -364,6 +364,37 @@ class ACTNormalizerTests(unittest.TestCase):
         self.assertNotIn("numero_acordo_conflict", record["validation_warning"])
         self.assertGreaterEqual(len(record["numero_acordo_evidences"]), 2)
 
+    def test_act_number_excludes_other_acts_and_preserves_same_source_conflicts(self) -> None:
+        def normalize(heading: str) -> dict:
+            payload = {"processo": "00000.000001/2020-00", "snapshot": {
+                "title": "Acordo de Cooperação Técnica",
+                "text": heading + "\nProcesso nº 00000.000001/2020-00\n"
+                "ACORDO DE COOPERAÇÃO TÉCNICA QUE ENTRE SI CELEBRAM O CENSIPAM E O INSTITUTO BETA.\n"
+                "CLÁUSULA PRIMEIRA - DO OBJETO\nACT nº 008/2023\nPortaria nº 77/2022\nEntrega pactuada entre as instituições.",
+            }}
+            return build_normalized_record(payload, Path("act.json"))
+
+        self.assertEqual(normalize("ACT nº 005/2024")["numero_acordo"], "005/2024")
+        self.assertEqual(normalize("ACT (Processo nº 00000.000001/2020-00)")["numero_acordo"], "")
+        self.assertEqual(normalize("Ofício menciona o ACT nº 006/2022")["numero_acordo"], "")
+        record = normalize("ACT nº 005/2024\nAcordo de Cooperação Técnica nº 006/2024")
+        self.assertEqual(record["numero_acordo"], "")
+        field = record["normalization_contract"]["fields"]["numero_acordo"]
+        self.assertEqual(field["field_state"], "CONFLICT")
+        self.assertEqual({item["value"] for item in field["evidences"]}, {"005/2024", "006/2024"})
+
+    def test_act_keeps_the_counterparty_and_intermediary_acronyms_attached_to_their_names(self) -> None:
+        payload = {"snapshot": {"text": (
+            "Acordo de Cooperação Técnica nº 001/2024\n\n"
+            "Acordo de Cooperação Técnica que entre si celebram o Instituto Beta, por intermédio do Centro Gama, e o CENSIPAM.\n\n"
+            "O Instituto Beta (IB), por intermédio do Centro Gama (CG), com sede na capital.\n\n"
+            "O CENSIPAM, por intermédio da Diretoria Delta (DD), com sede na capital.\n\n"
+            "CLÁUSULA PRIMEIRA - DO OBJETO\nEntrega pactuada entre as instituições."
+        )}}
+        record = build_normalized_record(payload, Path("act.json"))
+        self.assertEqual((record["orgao_convenente_nome"], record["orgao_convenente_sigla"]), ("Instituto Beta", "IB"))
+        self.assertEqual(record["orgao_intermediario"], "Centro Gama - CG")
+
     def test_numero_acordo_falls_back_to_selected_document_title(self) -> None:
         payload = {
             "processo": "60093.000183/2021-36",

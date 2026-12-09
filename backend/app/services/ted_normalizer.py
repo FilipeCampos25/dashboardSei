@@ -191,6 +191,8 @@ class ExtractedField:
     def status(self) -> str:
         if self.warning in _MONEY_DIAGNOSTICS:
             return _MONEY_DIAGNOSTICS[self.warning][0]
+        if self.warning in {"ambiguous_unit_candidates", "ambiguous_ted_identity_candidates"}:
+            return "conflict"
         return "extracted" if self.value else "missing"
 
 
@@ -239,7 +241,7 @@ UNIT_ALIASES = {
 
 UNIT_STOP_LABELS = (
     "nome da autoridade", "nome do responsavel", "autoridade competente", "responsavel pelo acompanhamento",
-    "nome da secretaria", "nome do departamento", "unidade responsavel", "coordenacao", "coordenador",
+    "nome da secretaria", "nome do departamento", "unidade responsavel",
     "cargo", "cpf", "cnpj", "ato de nomeacao", "ato de reconducao", "identificacao do ato",
     "endereco", "assinatura", "ug siafi", "ug/siafi", "numero e nome da unidade gestora",
 )
@@ -716,44 +718,91 @@ def _extract_vigencia(snapshot: Dict[str, Any], text: str) -> Dict[str, Extracte
     return result
 
 
+_TED_HEADING = r"(?:termo de execucao descentralizada(?:\s*\(\s*ted\s*\))?|ted)"
+_TED_YEAR = r"(?:19|20)\d{2}"
+_TED_HEADING_PAIR = re.compile(
+    rf"^(?:plano de trabalho do )?{_TED_HEADING}\s*"
+    rf"(?:n(?:umero|[o°])?\.?\s*:?\s*)?(?P<number>\d+)"
+    rf"(?:(?:\s*/\s*(?:[a-z][a-z0-9-]*\s*/\s*)?|\s+de\s+)(?P<year>{_TED_YEAR}))?"
+    r"(?=\s*(?:$|[-–—]\s+\D|\(\d+\)\s*$))"
+)
+_TED_IDENTITY_FIELDS = ("numero_ted", "ano_ted", "unidade_descentralizadora", "unidade_descentralizada")
+_TED_HEADING_END = re.compile(r"^(?:\d+(?:\.\d+)*[ .)]+)?(?:dados (?:cadastrais|da unidade)|objeto\b|clausula\b)")
+_TED_IDENTITY_LABEL = re.compile(
+    r"(numero|ano)(?: (?:do )?(ted|termo de execucao descentralizada))?\s*:?"
+)
+
+
+def _ted_number_in_tables(snapshot: Dict[str, Any]) -> Iterable[tuple[str, ExtractedField]]:
+    for table_index, rows in enumerate(_tables(snapshot), start=1):
+        ted_heading = len(rows) > 0 and any(re.fullmatch(_TED_HEADING, _norm(cell)) for cell in rows[0])
+        for row_index, row in enumerate(rows, start=1):
+            labels = [_TED_IDENTITY_LABEL.fullmatch(_norm(cell)) for cell in row]
+            ted_row = ted_heading or any(label and label[2] for label in labels)
+            for column, (cell, label) in enumerate(zip(row, labels), start=1):
+                if not label or not ted_row:
+                    continue
+                field_name = "numero_ted" if label[1] == "numero" else "ano_ted"
+                token = r"\d+" if field_name == "numero_ted" else _TED_YEAR
+                for value_row, value_column in ((row_index, column + 1), (row_index + 1, column)):
+                    if value_row > len(rows) or value_column > len(rows[value_row - 1]):
+                        continue
+                    raw = rows[value_row - 1][value_column - 1]
+                    if re.fullmatch(token, raw):
+                        yield field_name, ExtractedField(
+                            value=raw, raw_value=f"{cell} | {raw}", source=f"snapshot.tables[{table_index}]",
+                            rule_id="ted.identity.labeled_cell", matched_key=cell,
+                            table_index=table_index, row_index=value_row, column_index=value_column,
+                            confidence="high",
+                        )
+                        break
+
+
 def _extract_numero_ano(snapshot: Dict[str, Any], text: str) -> tuple[ExtractedField, ExtractedField]:
+    candidates = {"numero_ted": [], "ano_ted": []}
+    for name, field in _ted_number_in_tables(snapshot):
+        candidates[name].append(field)
+    opening = []
+    for raw in text[:1800].splitlines():
+        line = _clean_spaces(raw)
+        if _TED_HEADING_END.match(_norm(line)):
+            break
+        opening.append(line)
     title = _clean_spaces(snapshot.get("title", ""))
-    pattern = re.compile(
-        r"(?:termo\s+de\s+execucao\s+descentralizada\s*(?:\(\s*ted\s*\))?|ted)"
-        r"\s*(?:n(?:umero|[oº°])?\.?\s*)?(\d+)\s*/\s*(20\d{2}|19\d{2})",
-        flags=re.IGNORECASE,
+    for source, lines in (("snapshot.text", opening), ("snapshot.title", [title])):
+        for line in lines:
+            normalized = _norm(line)
+            if source == "snapshot.title":
+                normalized = re.sub(r"^sei(?:/[^ ]+)?\s+-\s+\d+\s+-\s+", "", normalized)
+            match = _TED_HEADING_PAIR.match(normalized)
+            if match:
+                for name, value in zip(candidates, (match["number"], match["year"])):
+                    if value:
+                        candidates[name].append(ExtractedField(
+                            value=value, raw_value=line, source=source, rule_id="ted.identity.heading",
+                            confidence="high" if source == "snapshot.text" else "medium",
+                        ))
+
+    has_document_evidence = any(
+        field.confidence == "high" for fields in candidates.values() for field in fields
     )
-    candidates: List[tuple[int, str, str, str, str]] = []
-    for source, raw_source, source_rank in (("snapshot.title", title, 3), ("snapshot.text", text, 2)):
-        for raw_line in str(raw_source or "").splitlines() or (str(raw_source or ""),):
-            line = _clean_spaces(raw_line)
-            normalized_line = _norm(line)
-            for match in pattern.finditer(normalized_line):
-                # A TED identity used as the line heading is stronger than an incidental body reference.
-                contextual_rank = source_rank if source == "snapshot.title" or match.start() <= 4 else 1
-                candidates.append((contextual_rank, match.group(1), match.group(2), line[match.start():match.end()], source))
-    if candidates:
-        best_rank = max(candidate[0] for candidate in candidates)
-        best = [candidate for candidate in candidates if candidate[0] == best_rank]
-        pairs = {(candidate[1], candidate[2]) for candidate in best}
-        candidate_evidences = tuple(
-            {
-                "raw_value": candidate[3], "source": candidate[4],
-                "rule_id": "ted.identity.candidate",
-            }
-            for candidate in sorted(best, key=lambda item: (item[1], item[2], item[4], item[3]))
-        )
-        if len(pairs) == 1:
-            chosen = sorted(best, key=lambda item: (item[4], item[3]))[0]
-            return (
-                ExtractedField(value=chosen[1], raw_value=chosen[3], source=chosen[4], rule_id="ted.numero", candidate_evidences=candidate_evidences),
-                ExtractedField(value=chosen[2], raw_value=chosen[3], source=chosen[4], rule_id="ted.ano", candidate_evidences=candidate_evidences),
+    resolved = []
+    for name, fields in candidates.items():
+        best = [field for field in fields if field.confidence == ("high" if has_document_evidence else "medium")]
+        evidences = tuple(vars(field) for field in fields)
+        keys = {field.value.lstrip("0") for field in best}
+        if len(keys) > 1:
+            result = ExtractedField(
+                rule_id=f"ted.{name}.conflict", warning="ambiguous_ted_identity_candidates",
+                candidate_evidences=evidences,
             )
-        return (
-            ExtractedField(rule_id="ted.numero.ambiguous", warning="ambiguous_ted_identity_candidates", candidate_evidences=candidate_evidences),
-            ExtractedField(rule_id="ted.ano.ambiguous", warning="ambiguous_ted_identity_candidates", candidate_evidences=candidate_evidences),
-        )
-    return ExtractedField(rule_id="ted.numero"), ExtractedField(rule_id="ted.ano")
+        elif best:
+            warning = "ted_title_disagrees" if any(field.value.lstrip("0") not in keys for field in fields) else ""
+            result = replace(best[0], warning=warning, candidate_evidences=evidences)
+        else:
+            result = ExtractedField(rule_id=f"ted.{name}.missing", candidate_evidences=evidences)
+        resolved.append(result)
+    return resolved[0], resolved[1]
 
 
 def _extract_unit_legacy(snapshot: Dict[str, Any], text: str, *, decentralized: bool) -> ExtractedField:
@@ -798,6 +847,9 @@ def _alias_pattern(alias: str) -> re.Pattern[str]:
 
 def _next_unit_label_start(normalized: str, start: int) -> int:
     positions = []
+    coordination = re.search(r"\b(?:coordenacao|coordenador)\s*:", normalized[start:])
+    if coordination:
+        positions.append(start + coordination.start())
     labels = list(UNIT_STOP_LABELS)
     for aliases in UNIT_ALIASES.values():
         labels.extend(alias.text for alias in aliases)
@@ -820,7 +872,7 @@ def _normalize_unit_value(value: str, *, from_ug: bool) -> str:
         )
         if match:
             cleaned = _clean_spaces(match.group(1)).strip(" :-–—.;|")
-    return cleaned
+    return cleaned if any(character.isalpha() for character in cleaned) else ""
 
 
 def _candidate_from_cell(
@@ -918,7 +970,9 @@ def _collect_unit_candidates(snapshot: Dict[str, Any], text: str) -> Dict[str, L
                     if context and field_name != context:
                         continue
                     for alias in aliases:
-                        if alias.rule == "block_name" and not _alias_pattern(alias.text).match(cell_norm):
+                        if alias.rule == "block_name" and not _alias_pattern(alias.text).match(
+                            re.sub(r"^[a-z]\s*[)\-]\s*", "", cell_norm)
+                        ):
                             continue
                         candidate = _candidate_from_cell(
                             field_name=field_name,
@@ -953,6 +1007,26 @@ def _collect_unit_candidates(snapshot: Dict[str, Any], text: str) -> Dict[str, L
                                         rule_id=f"ted.unit.{alias.rule}.horizontal",
                                         source=f"snapshot.tables[{table_index}]",
                                     ))
+
+    # Older forms explicitly pair the CNPJ and razão social inside each role's registration block.
+    form_roles = {"repassadora": "unidade_descentralizadora", "recebedora": "unidade_descentralizada"}
+    lines = [_clean_spaces(line) for line in text.splitlines() if _clean_spaces(line)]
+    for index, line in enumerate(lines[:-1]):
+        heading = re.fullmatch(r"dados da unidade (repassadora|recebedora)", _norm(line))
+        if not heading:
+            continue
+        role = form_roles[heading[1]]
+        block = lines[index + 1:index + 7]
+        for label, raw in zip(block, block[1:]):
+            if _norm(label).startswith("dados da unidade"):
+                break
+            if re.search(r"\bcnp\s*j\b.*\brazao social\b", _norm(label)):
+                name = re.fullmatch(r"\d{2}\.?\d{3}\.?\d{3}/\d{4}-\d{2}\s+(.+)", raw)
+                if name and (value := _normalize_unit_value(name[1], from_ug=False)):
+                    candidates[role].append(UnitCandidate(
+                        role, value, raw, label, "", "", "", "high", "ted.unit.form_razao_social", "snapshot.text",
+                    ))
+                break
 
     # Only the current TED snapshot text is eligible for fallback; ACT/PT payload data is ignored.
     for field_name in UNIT_ALIASES:
@@ -1167,8 +1241,9 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path | str) -> t
     for name in ("unidade_descentralizadora", "unidade_descentralizada"):
         if fields[name].warning and fields[name].warning != "missing":
             notes.append(f"{name}:{fields[name].warning}")
-    if fields["numero_ted"].warning:
-        notes.append(f"numero_ano:{fields['numero_ted'].warning}")
+    for warning in dict.fromkeys(fields[name].warning for name in _TED_IDENTITY_FIELDS[:2]):
+        if warning:
+            notes.append(f"numero_ano:{warning}")
     if fields["valor_global"].warning:
         notes.append(f"valor_global:{fields['valor_global'].warning}")
 
@@ -1291,7 +1366,7 @@ def build_ted_field_result(
             column_index = _diagnostic_index(item.get("column_index"))
             has_structural_location = any(value is not None for value in (table_index, row_index, column_index))
             location = None
-            if has_structural_location or (field_name == "valor_global" and source_path):
+            if has_structural_location or (field_name in (*_TED_IDENTITY_FIELDS, "valor_global") and source_path):
                 location = EvidenceLocation(
                     source_path=str(source_path) if source_path else None,
                     table_index=table_index,

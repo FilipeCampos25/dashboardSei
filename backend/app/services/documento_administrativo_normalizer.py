@@ -125,6 +125,49 @@ def _line_value(text: str, labels: tuple[str, ...]) -> str:
     return ""
 
 
+_INSTITUTIONAL_ADDRESSEE = (
+    r"(?:centro|comando|coordena[cç][aã]o|departamento|diretoria|gabinete|instituto|"
+    r"estado-maior|minist[eé]rio|secretaria|superintend[eê]ncia|universidade)\s+.+"
+)
+_INSTITUTIONAL_OFFICE = re.compile(
+    rf"(?:diretor(?:a)?\s*-?\s*geral|chefe)\s+d[ao]\s+({_INSTITUTIONAL_ADDRESSEE}|[A-Z][A-Za-z]{{2,}})",
+    re.IGNORECASE,
+)
+
+
+_DESTINATION_LABELS = ("Para", "Ao", "A", "À", "Destino", "Destinatario", "Destinatário")
+
+
+def _institutional_addressees(text: str) -> list[tuple[str, str, int]]:
+    document = re.search(r"(?im)^\s*(?:of[ií]cio|memorando|despacho)\s+n(?:[º°o.]|[úu]mero)", text)
+    if not document:
+        return []
+    subject = re.search(r"(?im)^\s*assunto\s*:", text[document.end():])
+    if not subject:
+        return []
+    heading, *address = text[document.end():][:subject.start()].split("\n")
+    lines = [line.strip() for line in address if line.strip()]
+    recipients = []
+    for index, line in enumerate(lines):
+        match = re.fullmatch(rf"(?:ao|aos|à|às)\s+({_INSTITUTIONAL_ADDRESSEE})", line, re.IGNORECASE)
+        if match:
+            recipients.append((_clean_spaces(match[1].rstrip(",;")), line))
+            continue
+        salutation = re.fullmatch(r"(?:ao senhor|à senhora)(?:\s+(.+))?", line, re.IGNORECASE)
+        if not salutation:
+            continue
+        block = lines[index + 1:index + 5] if not salutation[1] else []
+        named = [item for item in block if re.fullmatch(_INSTITUTIONAL_ADDRESSEE, item, re.IGNORECASE)]
+        if len(named) == 1:
+            recipients.append((_clean_spaces(named[0]), named[0]))
+        elif not named:
+            for office, raw in [(salutation[1] or "", line), *((item, item) for item in block)]:
+                match = _INSTITUTIONAL_OFFICE.fullmatch(office.rstrip(",;"))
+                if match and (" " in match[1] or re.search(rf"/{re.escape(match[1])}(?=/|\s|$)", heading, re.IGNORECASE)):
+                    recipients.append((_clean_spaces(match[1]), raw))
+    return [(name, raw, text.index(raw, document.end())) for name, raw in dict.fromkeys(recipients)]
+
+
 def _extract_data(text: str) -> str:
     # Legacy CSV contract; contextual resolution is deliberately confined to V2.
     match = re.search(DATE_PATTERN, text, flags=re.IGNORECASE)
@@ -525,7 +568,9 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path, fallback_r
     analysis = classify_cooperation_snapshot(snapshot, "administrativo", collection_context=collection, processo=processo)
     text = _snapshot_text(snapshot)
     origem = _line_value(text, ("De", "Origem", "Remetente"))
-    destino = _line_value(text, ("Para", "Ao", "A", "Destino", "Destinatario", "Destinatário"))
+    destino = _line_value(text, _DESTINATION_LABELS)
+    if not destino:
+        destino = " | ".join(dict.fromkeys(name for name, _, _ in _institutional_addressees(text)))
 
     signature_dates = _extract_signature_dates(text)
 
@@ -650,6 +695,17 @@ def build_administrativo_v2_record(
         "acao_solicitada": contextual_action,
         "prazo": contextual_deadline,
     }
+    addressees = _institutional_addressees(text)
+    if addressees and not _line_value(text, _DESTINATION_LABELS):
+        contextual_fields["destino"] = FieldResult(
+            field_name="destino", state=FieldState.PRESENT,
+            value=" | ".join(dict.fromkeys(name for name, _, _ in addressees)),
+            evidences=tuple(_field_evidence(
+                "destino", raw, identity=identity, source_path=source_path,
+                rule_id="administrativo.destino.enderecamento_institucional",
+                section="enderecamento", position=position,
+            ) for _, raw, position in addressees),
+        )
     for field_name in _ADMIN_V2_FIELDS:
         if field_name == "data":
             field = _resolve_document_date(

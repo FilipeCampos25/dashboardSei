@@ -384,6 +384,47 @@ class PTNormalizerTests(unittest.TestCase):
         self.assertTrue(record["acoes_raw"])
         self.assertEqual(record["normalization_status"], "completo_padronizado")
 
+    def test_pt_partner_uses_named_unit_in_the_participant_table(self) -> None:
+        path = Path("synthetic_pt.json")
+        rows = [["PARTÍCIPE 2"], ["Unidade:", "Universidade Alfa (UA)", "CNPJ:", "00.000.000/0001-01"],
+                ["Representante", "Pessoa A"], ["PARTÍCIPE 1"], ["Unidade:", "Instituto Beta (IB)"]]
+        payload = {"snapshot": {"text": "PLANO DE TRABALHO\nObjeto: entrega institucional.", "tables": [{"rows": rows}]}}
+        preview = {"parceiro": "Universidade Citada"}
+        legacy = build_normalized_record(payload, preview, path)
+        self.assertEqual(legacy["parceiro"], "Universidade Alfa (UA)")
+        v2 = build_pt_v2_record(legacy, payload, preview, source_path=path)
+        field = next(item for item in v2["fields"] if item["field_name"] == "parceiro")
+        self.assertEqual(field["value"], legacy["parceiro"])
+        location = field["evidences"][0]["location"]
+        self.assertEqual((location["table_index"], location["row_index"], location["column_index"]), (1, 2, 2))
+
+        payload["snapshot"]["tables"].append({"rows": [["PARTÍCIPE 2"], ["Unidade", "Universidade Gama"]]})
+        legacy = build_normalized_record(payload, preview, path)
+        self.assertEqual(legacy["parceiro"], "")
+        v2 = build_pt_v2_record(legacy, payload, preview, source_path=path)
+        field = next(item for item in v2["fields"] if item["field_name"] == "parceiro")
+        self.assertEqual((field["state"], field["value"]), ("CONFLICT", None))
+        self.assertEqual({item["raw_evidence"] for item in field["evidences"]}, {"Universidade Alfa (UA)", "Universidade Gama"})
+
+        for heading, expected in (("1.2. PARTÍCIPE", "Unidade de Pesquisa Alfa"),
+                                  ("1.2. PARTÍCIPE 2 - UALFA", "UALFA"),
+                                  ("1.2. PARTÍCIPE 2 - EXECUTOR", "Unidade de Pesquisa Alfa")):
+            with self.subTest(heading=heading):
+                payload["snapshot"]["tables"] = [{"rows": [[heading], ["Unidade:", "Unidade de Pesquisa Alfa"]]}]
+                legacy = build_normalized_record(payload, preview, path)
+                self.assertEqual(legacy["parceiro"], expected)
+
+        payload["snapshot"] = {"text": (
+            "PLANO DE TRABALHO\nPARTÍCIPE 1\nUnidade: Instituto Alfa (IA) CNPJ: 00.000.000/0001-01\n"
+            "PARTÍCIPE 2\nUnidade: Centro Gestor do Projeto (CENSIPAM)\n"
+            "OBJETO: cooperação institucional\nPartícipe 3\nUnidade: Universidade citada"
+        )}
+        legacy = build_normalized_record(payload, preview, path)
+        self.assertEqual(legacy["parceiro"], "Instituto Alfa (IA)")
+        v2 = build_pt_v2_record(legacy, payload, preview, source_path=path)
+        field = next(item for item in v2["fields"] if item["field_name"] == "parceiro")
+        self.assertEqual(field["evidences"][0]["rule_id"], "pt.parceiro.qualificacao_textual")
+
     def test_parceiro_executor_e_acoes_por_tabela(self) -> None:
         payload = _payload(
             "61074.007095/2020-75",

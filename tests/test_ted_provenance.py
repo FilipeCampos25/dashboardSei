@@ -51,7 +51,9 @@ class TEDProvenanceTests(unittest.TestCase):
         self.assertTrue(validate_field_provenance(FieldResult.from_dict(unit)).is_valid)
 
         numero = fields["numero_ted"]
-        self.assertIsNone(numero["evidences"][0]["location"])
+        numero_location = numero["evidences"][0]["location"]
+        self.assertEqual(numero_location["source_path"], "ted_normalizer_rich.json")
+        self.assertIsNone(numero_location["table_index"])
 
     def test_derived_field_and_legacy_diagnostics_are_preserved(self) -> None:
         payload, row, diagnostics = self._rich()

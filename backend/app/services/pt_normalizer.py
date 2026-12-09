@@ -1101,12 +1101,96 @@ def _extract_document_partner(snapshot: Dict[str, Any]) -> str:
     return _clean_spaces(match.group(0)) if match else ""
 
 
-def _extract_partner(snapshot: Dict[str, Any], preview: Dict[str, str]) -> str:
-    document_partner = _extract_document_partner(snapshot)
-    if document_partner:
-        return document_partner
+_PT_PARTICIPANT_HEADING = re.compile(
+    r"(?:1\.(?P<section>\d+)\.\s*)?part[ií]cipe(?:\s+(?P<party>\d+))?"
+    r"(?:\s*[-–—]\s*(?P<label>[^:]+)|\s*:)?",
+    re.IGNORECASE,
+)
+_PT_PARTICIPANT_ROLES = frozenset({"EXECUTOR", "EXECUTORA", "CONCEDENTE", "INTERVENIENTE", "BENEFICIARIO", "PROPONENTE", "CONVENENTE"})
+_PT_LEGACY_PARTICIPANT_HEADING = re.compile(r"[12]\.\s*(?:part[ií]cipe|concedente|conveni?ente)(?:\s*-\s*concedente)?", re.IGNORECASE)
+_PT_INSTITUTION_LINE = re.compile(
+    r"(?:associa[cç][aã]o|centro|companhia|comando|departamento|empresa|estado-maior|"
+    r"funda[cç][aã]o|instituto|minist[eé]rio|pol[ií]cia|secretaria|universidade)\s+.+",
+    re.IGNORECASE,
+)
+
+
+def _pt_text_registration_candidates(snapshot: Dict[str, Any]) -> Dict[str, str]:
+    lines = [_clean_spaces(line) for line in str(snapshot.get("text", "") or "")[:8000].splitlines() if _clean_spaces(line)]
+    names = {}
+    for index, line in enumerate(lines[:-1]):
+        if re.match(r"^(?:\d+[. ]+)?objeto\b", _normalize_text(line)):
+            break
+        heading = _PT_PARTICIPANT_HEADING.fullmatch(line)
+        if not (heading and (heading["party"] or heading["section"])) and not _PT_LEGACY_PARTICIPANT_HEADING.fullmatch(line):
+            continue
+        following = lines[index + 1]
+        unit = re.fullmatch(r"unidade\s*:\s*(.*)", following, re.IGNORECASE)
+        if unit:
+            following = unit[1] or (lines[index + 2] if index + 2 < len(lines) else "")
+        following = re.split(r"\s*\b(?:CNPJ|CPF|endere[cç]o|representante|respons[aá]vel)\s*:", following,
+                             maxsplit=1, flags=re.IGNORECASE)[0].rstrip(" ;-")
+        if _PT_INSTITUTION_LINE.fullmatch(following):
+            names.setdefault(_normalize_text(following), following)
+    if not any("censipam" in key for key in names):
+        return {}
+    return {key: value for key, value in names.items() if "censipam" not in key}
+
+
+def _partner_field(snapshot: Dict[str, Any], preview: Dict[str, str]) -> Dict[str, Any]:
+    value = _extract_document_partner(snapshot)
+    if value:
+        return _field_or_missing(
+            value=value, raw_value=value, source_type=SOURCE_DOCUMENT_TEXT,
+            confidence=CONFIDENCE_HIGH, rule_id="pt.parceiro.preview_or_document_text",
+        )
+    candidates = {}
+    for table_index, table in enumerate(snapshot.get("tables", []) or [], start=1):
+        rows = table.get("rows", []) if isinstance(table, dict) else []
+        partner_heading = None
+        for row_index, row in enumerate(rows, start=1):
+            cells = _table_cells(row)
+            heading = _PT_PARTICIPANT_HEADING.fullmatch(_clean_spaces(" ".join(cells)))
+            if heading:
+                party = heading["party"] or heading["section"]
+                partner_heading = (heading["label"] or "", row_index) if party == "2" else None
+            elif partner_heading and len(cells) >= 2 and _normalize_text(cells[0]).rstrip(":") == "unidade":
+                name = cells[1]
+                label, heading_row = partner_heading
+                # A named participant can designate a different operational unit in the next row.
+                if re.fullmatch(r"[A-Z]{3,12}", label) and label not in _PT_PARTICIPANT_ROLES:
+                    name, value_row, column = label, heading_row, 1
+                else:
+                    value_row, column = row_index, 2
+                if _has_content(name, min_alpha=3) and "censipam" not in _normalize_text(name):
+                    candidates.setdefault(_normalize_text(name), (name, table_index, value_row, column))
+    if candidates:
+        evidence = [
+            {"raw_value": name, "table_index": table_index, "row_index": row_index, "column_index": column,
+             "rule_id": "pt.parceiro.participe_2_heading" if column == 1 else "pt.parceiro.participe_2_unidade"}
+            for name, table_index, row_index, column in candidates.values()
+        ]
+        source_type = SOURCE_TABLE
+    else:
+        evidence = [{"raw_value": value, "rule_id": "pt.parceiro.qualificacao_textual"}
+                    for value in _pt_text_registration_candidates(snapshot).values()]
+        source_type = SOURCE_DOCUMENT_TEXT
+    if evidence:
+        resolved = len(evidence) == 1
+        name = evidence[0]["raw_value"]
+        field = _field_or_missing(
+            value=name if resolved else "", raw_value=name if resolved else "", source_type=source_type,
+            confidence=CONFIDENCE_HIGH, rule_id=evidence[0]["rule_id"] if resolved else "pt.parceiro.qualificacao",
+            warning="" if resolved else "pt.parceiro.units_conflict",
+        )
+        field["partner_evidence"] = evidence
+        return field
     preview_partner = _clean_spaces(str(preview.get("parceiro", "") or ""))
-    return preview_partner if _has_content(preview_partner, min_alpha=4) else ""
+    return _field_or_missing(
+        value=preview_partner if _has_content(preview_partner, min_alpha=4) else "", raw_value=preview_partner,
+        source_type=SOURCE_PREVIEW, confidence=CONFIDENCE_MEDIUM,
+        rule_id="pt.parceiro.preview_or_document_text", warning="preview_fallback",
+    )
 
 
 def _extract_atribuicoes(snapshot: Dict[str, Any]) -> str:
@@ -1384,10 +1468,9 @@ def _build_contract_fields(
     record: Dict[str, str],
     preview: Dict[str, str],
     snapshot: Dict[str, Any],
+    partner_field: Dict[str, Any],
 ) -> Dict[str, Dict[str, Any]]:
-    preview_partner = _clean_spaces(str(preview.get("parceiro", "") or ""))
     preview_objeto = _clean_spaces(str(preview.get("objeto", "") or ""))
-    document_partner = _extract_document_partner(snapshot)
     document_objeto = _extract_document_objeto(snapshot)
     vigencia_raw_source = _clean_spaces(record.get("vigencia_raw_source", ""))
     tables = snapshot.get("tables", []) or []
@@ -1399,14 +1482,7 @@ def _build_contract_fields(
     data_assinatura = _clean_spaces(record.get("data_assinatura", ""))
 
     return {
-        "parceiro": _field_or_missing(
-            value=record.get("parceiro", ""),
-            raw_value=document_partner or preview_partner,
-            source_type=SOURCE_DOCUMENT_TEXT if document_partner else SOURCE_PREVIEW,
-            confidence=CONFIDENCE_HIGH if document_partner else CONFIDENCE_MEDIUM,
-            rule_id="pt.parceiro.preview_or_document_text",
-            warning="" if document_partner else "preview_fallback",
-        ),
+        "parceiro": partner_field,
         "vigencia_inicio": _field_or_missing(
             value=record.get("vigencia_inicio", ""),
             raw_value=record.get("prazo_inicio_raw", ""),
@@ -1569,10 +1645,11 @@ def build_pt_v2_record(
     preview: Dict[str, str],
     *,
     source_path: str | Path | None = None,
+    identity: DocumentIdentity | None = None,
 ) -> Dict[str, Any]:
     """Build additive PT V2 provenance without changing legacy resolution."""
 
-    identity = _pt_document_identity(record, payload)
+    identity = identity if identity is not None else _pt_document_identity(record, payload)
     contract = record.get("normalization_contract", {})
     legacy_fields = contract.get("fields", {}) if isinstance(contract, dict) else {}
     location = EvidenceLocation(source_path=str(source_path)) if source_path else None
@@ -1582,6 +1659,21 @@ def build_pt_v2_record(
             continue
         value = field.get("value")
         present = value is not None and (not isinstance(value, str) or bool(value.strip()))
+        if field.get("partner_evidence"):
+            field_results.append(FieldResult(
+                field_name=field_name,
+                state=FieldState.PRESENT if present else FieldState.CONFLICT,
+                value=value if present else None,
+                evidences=tuple(FieldEvidence(
+                    field_name=field_name, source_kind=SourceKind.DOCUMENT, source_document=identity,
+                    rule_id=item["rule_id"], raw_evidence=item["raw_value"],
+                    location=EvidenceLocation(
+                        source_path=str(source_path) if source_path else None,
+                        table_index=item.get("table_index"), row_index=item.get("row_index"), column_index=item.get("column_index"),
+                    ),
+                ) for item in field["partner_evidence"]),
+            ))
+            continue
         unresolved_period = (
             field_name in {"vigencia_inicio", "vigencia_fim"}
             and record.get("period_source") == PERIOD_SOURCE_RELATIVE
@@ -1745,7 +1837,8 @@ def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], js
         validation_status = VALIDATION_STATUS_REJECTED
         is_canonical_candidate = False
         classification_reason = issue
-    parceiro = _extract_partner(snapshot, preview)
+    partner_field = _partner_field(snapshot, preview)
+    parceiro = partner_field["value"] or ""
     objeto = _extract_objeto(snapshot, preview)
     atribuicoes = _extract_atribuicoes(snapshot)
     atribuicoes_state = _atribuicoes_state(atribuicoes)
@@ -1788,7 +1881,7 @@ def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], js
         "preview_numero_act": _clean_spaces(str(preview.get("numero_act", "") or "")),
         "json_path": str(json_path),
     }
-    contract_fields = _build_contract_fields(record=record, preview=preview, snapshot=snapshot)
+    contract_fields = _build_contract_fields(record=record, preview=preview, snapshot=snapshot, partner_field=partner_field)
     for field_name, audit_name in (
         ("parceiro", "parceiro"),
         ("objeto", "objeto"),

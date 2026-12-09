@@ -52,6 +52,26 @@ class AdministrativoContextFieldsTests(unittest.TestCase):
         self.assertIn("Solicita-se", action.value)
         self.assertEqual("current_request", action.evidences[0].location.section)
 
+    def test_header_addressees_keep_all_named_units_and_exclude_body_mentions(self):
+        legacy, _, fields = self.resolve(
+            "Despacho nº 04/2024\nÀ Diretoria Alfa (DA)\nAo Centro Regional Beta (CRB)\n"
+            "Assunto: Encaminhamento\nÀ Secretaria Gama cabe o registro histórico.",
+            "Despacho nº 04/2024",
+        )
+        self.assertEqual(legacy["destino"], "Diretoria Alfa (DA) | Centro Regional Beta (CRB)")
+        self.assertEqual(fields["destino"].value, legacy["destino"])
+        self.assertEqual([e.raw_evidence for e in fields["destino"].evidences],
+                         ["À Diretoria Alfa (DA)", "Ao Centro Regional Beta (CRB)"])
+        self.assertEqual(legacy["origem"], "")
+
+    def test_letter_addressee_uses_institution_without_representative(self):
+        legacy, _, fields = self.resolve(
+            "Ofício nº 05/2024\nAo Senhor\nRepresentante Fictício\nDiretor-Geral\nInstituto Alfa (IA)\n"
+            "Assunto: Encaminhamento\nSolicitamos resposta.", "Ofício nº 05/2024",
+        )
+        self.assertEqual((legacy["origem"], legacy["destino"]), ("", "Instituto Alfa (IA)"))
+        self.assertEqual(fields["destino"].evidences[0].raw_evidence, "Instituto Alfa (IA)")
+
     def test_historical_action_is_not_promoted(self):
         legacy, _, fields = self.resolve("Em 2020, solicitamos o envio dos documentos. Atualmente, o processo encontra-se em análise.")
         self.assertTrue(legacy["acao_solicitada"])

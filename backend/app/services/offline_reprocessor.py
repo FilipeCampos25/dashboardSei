@@ -62,6 +62,11 @@ _FAMILY_FIELDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_ACT_IDENTIFICATION_FIELDS = frozenset({
+    "numero_acordo", "orgao_convenente", "orgao_convenente_nome", "orgao_convenente_sigla",
+    "orgao_intermediario", "unidade_responsavel",
+})
+
 
 class OfflineReprocessorError(RuntimeError):
     """Base error for unsafe or invalid reprocessor configuration."""
@@ -418,24 +423,39 @@ def reprocess_snapshot(
                 field_names=_FAMILY_FIELDS[resolved_family],
                 artifact_root=source_root,
             )
+            identity = DocumentIdentity.from_dict(recovered["identity"])
+            relative_path = source_path.relative_to(source_root).as_posix()
+            if resolved_family == "act":
+                from app.services.act_normalizer import build_act_v2_record
+
+                detailed = build_act_v2_record(legacy_record, dict(payload), source_path=relative_path, identity=identity)
+                fields = {field["field_name"]: field for field in detailed["fields"] if field["field_name"] in _ACT_IDENTIFICATION_FIELDS}
+                record_v2["fields"] = list({**{field["field_name"]: field for field in record_v2["fields"]}, **fields}.values())
+            elif resolved_family == "pt":
+                from app.services.pt_normalizer import build_pt_v2_record
+
+                detailed = build_pt_v2_record(legacy_record, dict(payload), {}, source_path=relative_path, identity=identity)
+                partner = next(field for field in detailed["fields"] if field["field_name"] == "parceiro")
+                record_v2["fields"] = [partner if field["field_name"] == "parceiro" else field for field in record_v2["fields"]]
             if resolved_family == "ted":
                 from app.services.ted_field_policy import apply_ted_field_policy
-                from app.services.ted_normalizer import _classify_ted_payload, build_ted_field_result
+                from app.services.ted_normalizer import _TED_IDENTITY_FIELDS, _classify_ted_payload, build_ted_field_result
 
-                relative_path = source_path.relative_to(source_root).as_posix()
-                diagnostic = next(item for item in ted_diagnostics if item["field_name"] == "valor_global")
-                diagnostic = {**diagnostic, "json_path": relative_path}
-                function = _classify_ted_payload(dict(payload)).resolved_function
-                _, policy_state = apply_ted_field_policy(function, [diagnostic])["valor_global"]
-                money = build_ted_field_result(
-                    diagnostic, DocumentIdentity.from_dict(recovered["identity"]),
-                    source_path=relative_path, policy_state=policy_state,
-                )
-                record_v2["fields"] = [
-                    money.to_dict() if field["field_name"] == "valor_global" else field
-                    for field in record_v2["fields"]
+                diagnostics = [
+                    {**item, "json_path": relative_path} for item in ted_diagnostics
+                    if item["field_name"] in (*_TED_IDENTITY_FIELDS, "valor_global")
                 ]
-                record_v2["ted_field_diagnostics"] = [diagnostic]
+                function = _classify_ted_payload(dict(payload)).resolved_function
+                policies = apply_ted_field_policy(function, diagnostics)
+                fields = {
+                    item["field_name"]: build_ted_field_result(
+                        item, identity, source_path=relative_path, policy_state=policies[item["field_name"]][1],
+                    ).to_dict() for item in diagnostics
+                }
+                record_v2["fields"] = [
+                    fields.get(field["field_name"], field) for field in record_v2["fields"]
+                ]
+                record_v2["ted_field_diagnostics"] = diagnostics
         record_v2["identity"] = recovered["identity"]
         record_v2["acquisition_state"] = recovered["acquisition_state"]
         record_v2["backfill_metadata"] = backfill_metadata

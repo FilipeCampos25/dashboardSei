@@ -91,7 +91,8 @@ class OfflineReprocessorTests(unittest.TestCase):
             record = envelope["record"]
             field = next(f for f in record["fields"] if f["field_name"] == "valor_global")
             self.assertEqual((field["state"], field["value"]), ("CONFLICT", None))
-            self.assertEqual({d["value"] for d in record["ted_field_diagnostics"][0]["candidate_evidences"]},
+            diagnostic = next(d for d in record["ted_field_diagnostics"] if d["field_name"] == "valor_global")
+            self.assertEqual({d["value"] for d in diagnostic["candidate_evidences"]},
                              {"100.00", "200.00"})
             self.assertEqual(record["identity"]["document_id"], "42")
             self.assertEqual(len(field["evidences"]), 2)
@@ -99,6 +100,29 @@ class OfflineReprocessorTests(unittest.TestCase):
                 self.assertEqual(evidence["source_document"], record["identity"])
                 self.assertEqual(evidence["location"]["source_path"], envelope["source_artifact"])
             self.assertEqual(_digest(source), before)
+
+    def test_ted_replay_has_scoped_instrument_fields_and_preserves_document_identity(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            source = root / "synthetic_ted.json"
+            source.write_text(json.dumps({
+                "document_type": "ted", "processo": "00000.000001/2020-00",
+                "collection": {"document_id": "42", "candidate_id": "43"},
+                "snapshot": {"text": "TERMO DE EXECUÇÃO DESCENTRALIZADA Nº 005/2024\nOBJETO: Entrega de teste."},
+            }), encoding="utf-8")
+            result = module.reprocess_snapshot(source, root / "derived")
+            self.assertEqual(result.status, "processed", result.reason)
+            record = json.loads(result.output.read_text(encoding="utf-8"))["record"]
+            identity = record["identity"]
+            self.assertEqual((identity["process_id"], identity["document_id"], identity["candidate_id"]),
+                             ("00000.000001/2020-00", "42", "43"))
+            fields = {field["field_name"]: field for field in record["fields"]}
+            for name, value in (("numero_ted", "005"), ("ano_ted", "2024")):
+                field = fields[name]
+                self.assertEqual(field["value"], value)
+                evidence, = field["evidences"]
+                self.assertEqual(evidence["source_document"], identity)
+                self.assertEqual(evidence["location"]["source_path"], source.name)
 
     def test_explicit_family_is_supported_but_unknown_family_is_not_guessed(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
