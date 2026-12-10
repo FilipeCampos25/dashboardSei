@@ -1,6 +1,6 @@
 # Etapa 3.3 — Validação integrada da classificação e seleção canônica
 
-**Status IMPLEMENTED, aguardando revisão humana.** A revisão humana aprovou a Etapa 3.2, registrada como `VALIDATED` em seu relatório e no commit `5d4808f8a12094b72852af86e6579c26291aab4f` (`fix(ted): distinguir instrumentos de documentos relacionados na selecao canonica`). O commit contém seis arquivos exclusivos da Etapa 3.2. Os 121 testes focados passaram antes do commit. A atualização preexistente do relatório da Etapa 3.1 permanece no diretório de trabalho.
+**Status VALIDATED.** A revisão humana aprovou a Etapa 3.3 para prosseguimento em 08/12/2026. A implementação está no commit `5a562187b55cff9b47a702c739027cbe9899be61` (`fix(normalizacao): alinhar extracao e contratos da selecao canonica`). O commit contém seis módulos de produção, dois arquivos de teste e este relatório. A atualização do relatório da Etapa 3.1 também consta desse commit preexistente. A Etapa 3.2 foi aprovada no commit `5d4808f8a12094b72852af86e6579c26291aab4f` (`fix(ted): distinguir instrumentos de documentos relacionados na selecao canonica`), após 121 testes focados.
 
 ## Matriz de integração
 
@@ -112,5 +112,3 @@ O inventário usa os vencedores e as publicações da tabela, com consulta aos d
 | Administrativos `60090.000615/2022-10` e `60093.000183/2021-36` | `prazo` sem valor V2, estado `UNRESOLVED` | O estado sinaliza ausência de resolução. A presença de um prazo acionável no documento exige verificação dos trechos de solicitação. Em notas e despachos, origem e destino podem estar `NOT_APPLICABLE`. Em memorandos e ofícios, a política também admite `EXPECTED_ELSEWHERE`. | Revisar em conjunto ação, unidade destinatária e prazo. Campos inaplicáveis e campos esperados em outra fonte não constituem falha de captura. |
 
 A validação se limita às capturas e aos inventários disponíveis. A validade formal das assinaturas e o teor dos documentos sem snapshot exigem evidência adicional. O formulário de 2017, a origem e a precisão das vigências, os valores monetários, os campos administrativos e as diferenças de consolidação seguem como pendências. A execução foi exclusivamente offline. A Etapa 4 fica reservada para revisão posterior.
-
-Commit independente sugerido `fix(normalizacao): alinhar extracao e contratos da selecao canonica`.

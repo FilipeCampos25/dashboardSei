@@ -306,14 +306,14 @@ class TEDNormalizerTests(unittest.TestCase):
         self.assertEqual(row["vigencia_fim"], "")
         self.assertEqual(row["vigencia_warning"], "vigencia_prazo_sem_data_base")
 
-    def test_signature_anchor_uses_latest_unique_signature_and_handles_end_of_month(self) -> None:
+    def test_clause_explicitly_uses_last_signature_and_handles_end_of_month(self) -> None:
         text = "\n".join([
             "Documento assinado eletronicamente por Pessoa B, em 31/01/2024, às 10:00.",
             "Documento assinado eletronicamente por Pessoa A, em 30/01/2024, às 09:00.",
             "Documento assinado eletronicamente por Pessoa B, em 31/01/2024, às 10:00.",
         ])
         row, _ = self._normalize_tables([{"rows": [
-            ["5. VIGÊNCIA"], ["Vigência de 1 mês a partir da assinatura do TED."],
+            ["5. VIGÊNCIA"], ["Vigência de 1 mês a partir da última assinatura do TED."],
         ]}], text=text)
         self.assertEqual(row["datas_assinatura"], "2024-01-30;2024-01-31")
         self.assertEqual(row["vigencia_inicio"], "2024-01-31")

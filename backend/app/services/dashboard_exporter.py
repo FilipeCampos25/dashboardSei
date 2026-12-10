@@ -13,7 +13,7 @@ from app.services.act_normalizer import (
     PUBLICATION_STATUS_GOLD as ACT_PUBLICATION_STATUS_GOLD,
     VALIDATION_STATUS_VALID,
 )
-from app.services.pt_normalizer import PUBLICATION_STATUS_GOLD as PT_PUBLICATION_STATUS_GOLD
+from app.services.pt_normalizer import PUBLICATION_STATUS_GOLD as PT_PUBLICATION_STATUS_GOLD, _load_preview_map
 from app.services.dashboard_field_resolver import (
     COMPLEMENT,
     PREVIEW,
@@ -22,6 +22,7 @@ from app.services.dashboard_field_resolver import (
     ResolutionPolicy,
     resolve_field,
 )
+from app.services.dashboard_provenance import DashboardProvenance, field_candidate
 
 
 def _log(logger: Any, level: str, msg: str, *args: Any) -> None:
@@ -171,11 +172,12 @@ def _value_source(value: str, source: str) -> Dict[str, str]:
 def _resolved_value(field_name: str, candidates: List[FieldCandidate], precedence: tuple[tuple[str, str], ...]) -> Dict[str, Any]:
     resolution = resolve_field(ResolutionPolicy(field_name, precedence), candidates)
     if resolution.winner is None:
-        return {**_value_source("", "missing"), "conflicts": (), "rule_id": resolution.rule_id}
+        return {**_value_source("", "missing"), "conflicts": (), "rule_id": resolution.rule_id, "resolution": resolution}
     result: Dict[str, Any] = {
         **_value_source(str(resolution.value), resolution.winner.source),
         "conflicts": tuple(str(candidate.value) for candidate in resolution.conflicts),
         "rule_id": resolution.rule_id,
+        "resolution": resolution,
     }
     return result
 
@@ -201,7 +203,8 @@ def _read_json_payload(path: Path, logger: Any = None) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
     except Exception as exc:
         _log(logger, "warning", "Dashboard exporter: falha ao ler JSON %s (%s).", path, exc)
         return {}
@@ -211,7 +214,7 @@ def _resolve_json_path(raw_path: str, output_dir: Path) -> Path | None:
     return optional_artifact(raw_path, output_dir)
 
 
-def _ted_payload(row: Dict[str, str], output_dir: Path, logger: Any = None) -> Dict[str, Any]:
+def _ted_payload(row: Dict[str, str], output_dir: Path, logger: Any = None) -> tuple[Dict[str, Any], str]:
     normalized_payload = {
         "objeto": _clean_spaces(row.get("objeto", "")),
         "valor_global": _clean_spaces(row.get("valor_global", "")),
@@ -219,16 +222,16 @@ def _ted_payload(row: Dict[str, str], output_dir: Path, logger: Any = None) -> D
         "uf": _clean_spaces(row.get("uf", "")),
     }
     if any(normalized_payload.values()):
-        return normalized_payload
+        return normalized_payload, "ted_gold"
     json_path = _resolve_json_path(row.get("json_path", ""), output_dir)
     if json_path is None:
-        return {}
+        return {}, "missing"
     payload = _read_json_payload(json_path, logger=logger)
     snapshot = payload.get("snapshot", {})
     if not isinstance(snapshot, dict):
-        return {}
+        return {}, "missing"
     api_payload = snapshot.get("api_payload", {})
-    return api_payload if isinstance(api_payload, dict) else {}
+    return (api_payload, "ted_api_payload") if isinstance(api_payload, dict) else ({}, "missing")
 
 
 def _document_gold_index(path: Path, logger: Any = None) -> Dict[tuple[str, str], bool]:
@@ -380,9 +383,17 @@ def _summarize_act_rejections(rows: List[Dict[str, str]]) -> str:
     return " | ".join(f"{key}({count})" for key, count in sorted(counts.items()))
 
 
+def _period_label_columns(row: Dict[str, str]) -> tuple[str, str]:
+    return (
+        "vigencia_inicio" if row.get("vigencia_inicio") else "data_inicio_vigencia",
+        "vigencia_fim" if row.get("vigencia_fim") else "data_fim_vigencia",
+    )
+
+
 def _period_label(row: Dict[str, str]) -> str:
-    start = _clean_spaces(row.get("vigencia_inicio", "") or row.get("data_inicio_vigencia", ""))
-    end = _clean_spaces(row.get("vigencia_fim", "") or row.get("data_fim_vigencia", ""))
+    start_column, end_column = _period_label_columns(row)
+    start = _clean_spaces(row.get(start_column, ""))
+    end = _clean_spaces(row.get(end_column, ""))
     if start or end:
         return f"{start}..{end}"
     return ""
@@ -419,21 +430,21 @@ def _pt_field_source(row: Dict[str, str], field_name: str, pt_gold: bool) -> str
     return "pt_gold" if pt_gold else "pt_silver_structured"
 
 
-def _best_numero(preview: Dict[str, str], act_row: Dict[str, str], act_gold: bool) -> Dict[str, str]:
+def _best_numero(preview: Dict[str, str], act_row: Dict[str, str], act_gold: bool) -> Dict[str, Any]:
     act_numero = _clean_spaces(act_row.get("numero_acordo", "")) if act_gold else ""
     preview_numero = _clean_spaces(preview.get("numero_act", ""))
     candidates = []
     if _is_valid_numero_acordo(act_numero):
-        candidates.append(FieldCandidate("numero_acordo", act_numero, "act_gold", "act.instrument", PRIMARY))
+        candidates.append(field_candidate("numero_acordo", act_numero, "act_gold", "act.instrument", PRIMARY, act_row, "numero_acordo"))
     if _is_valid_numero_acordo(preview_numero):
-        candidates.append(FieldCandidate("numero_acordo", preview_numero, "preview_fallback", "preview", PREVIEW))
+        candidates.append(field_candidate("numero_acordo", preview_numero, "preview_fallback", "preview", PREVIEW, preview, "numero_act"))
     resolution = resolve_field(
         ResolutionPolicy("numero_acordo", (("act.instrument", PRIMARY), ("preview", PREVIEW)), _numero_comparison_key),
         candidates,
     )
     if resolution.winner is None:
-        return _value_source("", "missing")
-    result = _value_source(str(resolution.value), resolution.winner.source)
+        return {**_value_source("", "missing"), "resolution": resolution}
+    result: Dict[str, Any] = {**_value_source(str(resolution.value), resolution.winner.source), "resolution": resolution}
     if resolution.conflicts:
         result["warning"] = f"numero_acordo_conflict: {resolution.winner.source}={resolution.value}; " + "; ".join(
             f"{candidate.source}={candidate.value}" for candidate in resolution.conflicts
@@ -456,14 +467,14 @@ def _best_partner(
     *,
     act_gold: bool,
     pt_gold: bool,
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     act_partner = _clean_spaces(act_row.get("orgao_convenente", "")) if act_gold else ""
     pt_partner = _clean_spaces(pt_row.get("parceiro", ""))
     preview_partner = _clean_spaces(preview.get("parceiro", ""))
     return _resolved_value("parceiro", [
-        FieldCandidate("parceiro", act_partner, "act_gold", "act.instrument", PRIMARY),
-        FieldCandidate("parceiro", pt_partner, _pt_field_source(pt_row, "parceiro", pt_gold), "pt.work_plan", COMPLEMENT),
-        FieldCandidate("parceiro", preview_partner, "preview_fallback", "preview", PREVIEW),
+        field_candidate("parceiro", act_partner, "act_gold", "act.instrument", PRIMARY, act_row, "orgao_convenente"),
+        field_candidate("parceiro", pt_partner, _pt_field_source(pt_row, "parceiro", pt_gold), "pt.work_plan", COMPLEMENT, pt_row, "parceiro"),
+        field_candidate("parceiro", preview_partner, "preview_fallback", "preview", PREVIEW, preview, "parceiro"),
     ], (("act.instrument", PRIMARY), ("pt.work_plan", COMPLEMENT), ("preview", PREVIEW)))
 
 
@@ -474,27 +485,42 @@ def _best_object(
     *,
     act_gold: bool,
     pt_gold: bool,
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     act_objeto = _clean_spaces(act_row.get("objeto", "")) if act_gold else ""
     pt_objeto = _clean_spaces(pt_row.get("objeto", ""))
     preview_objeto = _clean_spaces(preview.get("objeto", ""))
     return _resolved_value("objeto", [
-        FieldCandidate("objeto", act_objeto, "act_gold", "act.instrument", PRIMARY),
-        FieldCandidate("objeto", pt_objeto, _pt_field_source(pt_row, "objeto", pt_gold), "pt.work_plan", COMPLEMENT),
-        FieldCandidate("objeto", preview_objeto, "preview_fallback", "preview", PREVIEW),
+        field_candidate("objeto", act_objeto, "act_gold", "act.instrument", PRIMARY, act_row, "objeto"),
+        field_candidate("objeto", pt_objeto, _pt_field_source(pt_row, "objeto", pt_gold), "pt.work_plan", COMPLEMENT, pt_row, "objeto"),
+        field_candidate("objeto", preview_objeto, "preview_fallback", "preview", PREVIEW, preview, "objeto"),
     ], (("act.instrument", PRIMARY), ("pt.work_plan", COMPLEMENT), ("preview", PREVIEW)))
 
 
-def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dict[str, str], *, act_gold: bool, pt_gold: bool) -> Dict[str, str]:
+def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dict[str, str], *, act_gold: bool, pt_gold: bool) -> Dict[str, Any]:
     act_start = _clean_spaces(act_row.get("data_inicio_vigencia", "")) if act_gold else ""
     act_end = _clean_spaces(act_row.get("data_fim_vigencia", "")) if act_gold else ""
     pt_start = _clean_spaces(pt_row.get("vigencia_inicio", ""))
     pt_end = _clean_spaces(pt_row.get("vigencia_fim", ""))
     preview_raw = _clean_spaces(preview.get("vigencia", ""))
+    act_source = "act_gold" if act_gold else (
+        "act_silver" if act_row.get("publication_status") == "retained_silver" else "act_normalized"
+    )
+    act_components = {"raw": _period_label_columns(act_row)}
+    if act_gold:
+        act_components.update(inicio=("data_inicio_vigencia",), fim=("data_fim_vigencia",))
     candidates = [
-        FieldCandidate("vigencia", (act_start, act_end, _period_label(act_row)), "act_gold", "act.instrument", PRIMARY),
-        FieldCandidate("vigencia", (pt_start, pt_end, _period_label(pt_row)), _pt_field_source(pt_row, "vigencia", pt_gold), "pt.work_plan", COMPLEMENT),
-        FieldCandidate("vigencia", ("", "", preview_raw), "preview_fallback", "preview", PREVIEW),
+        field_candidate(
+            "vigencia", (act_start, act_end, _period_label(act_row)), act_source, "act.instrument", PRIMARY,
+            act_row, components=act_components, transformations={"raw": "dashboard.period_label"},
+        ),
+        field_candidate(
+            "vigencia", (pt_start, pt_end, _period_label(pt_row)), _pt_field_source(pt_row, "vigencia", pt_gold),
+            "pt.work_plan", COMPLEMENT, pt_row,
+            components={"raw": _period_label_columns(pt_row), "inicio": ("vigencia_inicio",), "fim": ("vigencia_fim",)},
+            transformations={"raw": "dashboard.period_label"},
+        ),
+        field_candidate("vigencia", ("", "", preview_raw), "preview_fallback", "preview", PREVIEW, preview,
+                        components={"raw": ("vigencia",)}),
     ]
     candidates = [candidate for candidate in candidates if any(candidate.value)]
     resolution = resolve_field(
@@ -502,7 +528,7 @@ def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dic
         candidates,
     )
     if resolution.winner is None:
-        return {"inicio": "", "fim": "", "raw": "", "source": "missing", "confidence": "missing", "conflicts": ()}
+        return {"inicio": "", "fim": "", "raw": "", "source": "missing", "confidence": "missing", "conflicts": (), "resolution": resolution}
     inicio, fim, raw = resolution.value
     return {
         "inicio": inicio,
@@ -512,12 +538,28 @@ def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dic
         "confidence": _confidence(resolution.winner.source),
         "conflicts": tuple(candidate.value for candidate in resolution.conflicts),
         "rule_id": resolution.rule_id,
+        "resolution": resolution,
     }
 
 
 def _last_signature_date(datas_assinatura: str) -> str:
     dates = [_clean_spaces(value) for value in datas_assinatura.split("|") if _clean_spaces(value)]
     return max(dates) if dates else ""
+
+
+def _signature_candidate(data: str, datas: str, source: str, function: str, relation: str,
+                         row: Dict[str, str]) -> FieldCandidate:
+    transformations = {}
+    if not data and datas:
+        transformations["data"] = "dashboard.signature.max_from_list"
+    if not datas and data:
+        transformations["datas"] = "dashboard.signature.list_from_single"
+    return field_candidate(
+        "data_assinatura", (data or _last_signature_date(datas), datas or data), source, function, relation, row,
+        components={"data": ("data_assinatura" if data else "datas_assinatura",),
+                    "datas": ("datas_assinatura" if datas else "data_assinatura",)},
+        transformations=transformations,
+    )
 
 
 def _best_data_assinatura(
@@ -528,7 +570,7 @@ def _best_data_assinatura(
     act_gold: bool,
     pt_gold: bool,
     memorando_gold: bool,
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     act_data = _clean_spaces(act_row.get("data_assinatura", "")) if act_gold else ""
     act_datas = _clean_spaces(act_row.get("datas_assinatura", "")) if act_gold else ""
     pt_data = _clean_spaces(pt_row.get("data_assinatura", ""))
@@ -536,21 +578,9 @@ def _best_data_assinatura(
     memorando_data = _clean_spaces(memorando_row.get("data_assinatura", "")) if memorando_gold else ""
     memorando_datas = _clean_spaces(memorando_row.get("datas_assinatura", "")) if memorando_gold else ""
     candidates = [
-        FieldCandidate("data_assinatura", (act_data or _last_signature_date(act_datas), act_datas or act_data), "act_gold", "act.instrument", PRIMARY),
-        FieldCandidate(
-            "data_assinatura",
-            (pt_data or _last_signature_date(pt_datas), pt_datas or pt_data),
-            "pt_gold" if pt_gold else "pt_silver_structured",
-            "pt.work_plan",
-            COMPLEMENT,
-        ),
-        FieldCandidate(
-            "data_assinatura",
-            (memorando_data or _last_signature_date(memorando_datas), memorando_datas or memorando_data),
-            "memorando_gold",
-            "admin.memorandum",
-            COMPLEMENT,
-        ),
+        _signature_candidate(act_data, act_datas, "act_gold", "act.instrument", PRIMARY, act_row),
+        _signature_candidate(pt_data, pt_datas, "pt_gold" if pt_gold else "pt_silver_structured", "pt.work_plan", COMPLEMENT, pt_row),
+        _signature_candidate(memorando_data, memorando_datas, "memorando_gold", "admin.memorandum", COMPLEMENT, memorando_row),
     ]
     candidates = [candidate for candidate in candidates if any(candidate.value)]
     resolution = resolve_field(
@@ -561,7 +591,7 @@ def _best_data_assinatura(
         candidates,
     )
     if resolution.winner is None:
-        return {"data": "", "datas": "", "source": "missing", "confidence": "missing", "conflicts": ()}
+        return {"data": "", "datas": "", "source": "missing", "confidence": "missing", "conflicts": (), "resolution": resolution}
     data, datas = resolution.value
     confidence = "medium" if resolution.winner.source == "memorando_gold" else _confidence(resolution.winner.source)
     return {
@@ -571,6 +601,7 @@ def _best_data_assinatura(
         "confidence": confidence,
         "conflicts": tuple(candidate.value for candidate in resolution.conflicts),
         "rule_id": resolution.rule_id,
+        "resolution": resolution,
     }
 
 
@@ -614,16 +645,28 @@ def _primary_document(
     return "Parceria", ""
 
 
-def _field_audit(value: Dict[str, Any]) -> str:
+def _field_audit(value: Dict[str, Any], provenance: DashboardProvenance) -> str:
     return json.dumps(
         {
             "source": value.get("source", "missing"),
             "rule_id": value.get("rule_id", ""),
             "conflicts": list(value.get("conflicts", ())),
+            "confidence": value.get("confidence", "missing"),
+            "consolidation_rule": value["resolution"].rule_id,
+            **provenance.resolution(value["resolution"]),
         },
         ensure_ascii=False,
         sort_keys=True,
     )
+
+
+def _act_alias(field: str, act_column: str, preview_column: str, act_row: Dict[str, str],
+               preview: Dict[str, str], act_gold: bool) -> FieldCandidate:
+    act_value = _clean_spaces(act_row.get(act_column, "")) if act_gold else ""
+    if act_value:
+        return field_candidate(field, act_value, "act_gold", "act.instrument", PRIMARY, act_row, act_column)
+    value = _clean_spaces(preview.get(preview_column, ""))
+    return field_candidate(field, value, "preview_fallback" if value else "missing", "preview", PREVIEW, preview, preview_column)
 
 
 def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str, Any]:
@@ -645,6 +688,10 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
         logger=logger,
     )
     ted_document_gold = _document_gold_index(output_dir / "v2" / "ted_normalizado.v2.json", logger=logger)
+    provenance = DashboardProvenance(
+        output_dir, lambda path: _read_json_payload(path, logger=logger), _normalize_processo,
+        _load_preview_map(output_dir, logger=logger),
+    )
 
     rows: List[Dict[str, Any]] = []
     divergence_rows: List[Dict[str, Any]] = []
@@ -658,7 +705,7 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
         ted_row = _best_ted_row(ted_grouped.get(processo, []))
         ted_status_rows = ted_status_grouped.get(processo, [])
         ted_gold = _is_ted_gold(ted_row)
-        ted_api_payload = _ted_payload(ted_row, output_dir, logger=logger) if ted_gold else {}
+        ted_api_payload, ted_payload_source = _ted_payload(ted_row, output_dir, logger=logger) if ted_gold else ({}, "missing")
 
         pt_quality = _pt_quality(pt_row)
         act_quality = _act_quality(act_row)
@@ -670,17 +717,10 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
         act_missing = _act_missing_fields(act_row)
         act_rejection_summary = _summarize_act_rejections(act_attempt_rows)
 
-        act_orgao = _clean_spaces(act_row.get("orgao_convenente", "")) if act_gold else ""
         preview_partner = _clean_spaces(preview.get("parceiro", ""))
-        source_act_parceiro = "act_gold" if act_orgao else ("preview_fallback" if preview_partner else "missing")
-        if not act_orgao:
-            act_orgao = preview_partner
-
-        act_objeto = _clean_spaces(act_row.get("objeto", "")) if act_gold else ""
         preview_objeto = _clean_spaces(preview.get("objeto", ""))
-        source_act_objeto = "act_gold" if act_objeto else ("preview_fallback" if preview_objeto else "missing")
-        if not act_objeto:
-            act_objeto = preview_objeto
+        act_partner = _act_alias("act_orgao_convenente", "orgao_convenente", "parceiro", act_row, preview, act_gold)
+        act_object = _act_alias("act_objeto", "objeto", "objeto", act_row, preview, act_gold)
 
         best_numero = _best_numero(preview, act_row, act_gold)
         act_numero = _clean_spaces(act_row.get("numero_acordo", "")) if act_gold else ""
@@ -732,9 +772,9 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
         if act_gold and act_quality == "gold_partial":
             if act_missing:
                 notes.append(f"act_missing={','.join(act_missing)}")
-        if source_act_objeto == "preview_fallback":
+        if act_object.source == "preview_fallback":
             notes.append("act_objeto=preview_fallback")
-        if source_act_parceiro == "preview_fallback":
+        if act_partner.source == "preview_fallback":
             notes.append("act_parceiro=preview_fallback")
         if pt_quality == "silver_only" and _period_label(pt_row):
             notes.append(f"pt_silver_vigencia={_period_label(pt_row)}")
@@ -787,12 +827,12 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
                 "act_data_assinatura": act_row.get("data_assinatura", "") if act_gold else "",
                 "act_data_inicio_vigencia": act_row.get("data_inicio_vigencia", "") if act_gold else "",
                 "act_data_fim_vigencia": act_row.get("data_fim_vigencia", "") if act_gold else "",
-                "act_orgao_convenente": act_orgao,
-                "act_objeto": act_objeto,
+                "act_orgao_convenente": act_partner.value,
+                "act_objeto": act_object.value,
                 "act_quality": act_quality,
                 "has_process_mismatch": has_process_mismatch,
-                "source_act_objeto": source_act_objeto,
-                "source_act_parceiro": source_act_parceiro,
+                "source_act_objeto": act_object.source,
+                "source_act_parceiro": act_partner.source,
                 "memorando_gold": memorando_gold,
                 "memorando_json_path": memorando_row.get("json_path", "") if memorando_gold else "",
                 "memorando_data_assinatura": memorando_row.get("data_assinatura", "") if memorando_gold else "",
@@ -833,27 +873,52 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
                 "best_objeto_source": best_objeto["source"],
                 "best_objeto_confidence": best_objeto["confidence"],
                 "normalization_issues": "; ".join(dict.fromkeys(issue for issue in issues if issue)),
-                "v2_primary_document_identity": json.dumps(
-                    {
-                        "type": documento_principal_tipo,
-                        "number": documento_principal_numero,
-                        "source_path": (
-                            ted_row.get("json_path", "") if documento_principal_tipo == "TED"
-                            else act_row.get("json_path", "") if documento_principal_tipo == "ACT"
-                            else pt_row.get("json_path", "") if documento_principal_tipo == "Plano de Trabalho"
-                            else ""
-                        ),
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
-                "v2_numero_resolution": _field_audit(best_numero),
-                "v2_parceiro_resolution": _field_audit(best_parceiro),
-                "v2_objeto_resolution": _field_audit(best_objeto),
-                "v2_vigencia_resolution": _field_audit(best_vigencia),
-                "v2_data_assinatura_resolution": _field_audit(best_data_assinatura),
+                "v2_numero_resolution": _field_audit(best_numero, provenance),
+                "v2_parceiro_resolution": _field_audit(best_parceiro, provenance),
+                "v2_objeto_resolution": _field_audit(best_objeto, provenance),
+                "v2_vigencia_resolution": _field_audit(best_vigencia, provenance),
+                "v2_data_assinatura_resolution": _field_audit(best_data_assinatura, provenance),
             }
         )
+        projection = {candidate.field_name: provenance.projection(candidate) for candidate in (act_partner, act_object)}
+        ted_payload_row = ted_row if ted_payload_source != "ted_api_payload" else {**ted_row, **{
+            name: ted_api_payload.get(name) for name in ("objeto", "valor_global", "situacao", "uf")
+        }}
+        for row, source, function, relation, columns in (
+            (act_row, "act_gold", "act.instrument", PRIMARY, {
+                "act_numero": "numero_acordo", "act_data_assinatura": "data_assinatura",
+                "act_data_inicio_vigencia": "data_inicio_vigencia", "act_data_fim_vigencia": "data_fim_vigencia",
+            }),
+            (pt_row, "pt_gold" if pt_gold else "pt_silver_structured", "pt.work_plan", COMPLEMENT, {
+                "pt_data_assinatura": "data_assinatura", "pt_vigencia_inicio": "vigencia_inicio", "pt_vigencia_fim": "vigencia_fim",
+            }),
+            (memorando_row, "memorando_gold", "admin.memorandum", COMPLEMENT, {"memorando_data_assinatura": "data_assinatura"}),
+            (ted_row, "ted_gold", "ted.instrument", PRIMARY, {"ted_numero": "numero_ted", "ted_ano": "ano_ted"}),
+            (ted_payload_row, ted_payload_source, "ted.instrument", PRIMARY, {
+                "ted_objeto": "objeto", "ted_valor_global": "valor_global", "ted_situacao": "situacao", "ted_uf": "uf",
+            }),
+        ):
+            for field, column in columns.items():
+                value = dashboard_row[field]
+                projection[field] = provenance.projection(field_candidate(
+                    field, value, source, function, relation, row, column,
+                ))
+        dashboard_row["v2_projected_fields"] = json.dumps(projection, ensure_ascii=False, sort_keys=True)
+        primary_row, primary_source, primary_function = {
+            "TED": (ted_row, "ted_gold", "ted.instrument"),
+            "ACT": (act_row, "act_gold", "act.instrument"),
+            "Plano de Trabalho": (pt_row, "pt_gold", "pt.work_plan"),
+            "Parceria": ({}, "missing", ""),
+        }[documento_principal_tipo]
+        primary = {
+            "type": documento_principal_tipo, "number": documento_principal_numero,
+            "source_path": primary_row.get("json_path", ""),
+            "rule_id": "dashboard.primary_document.v1",
+            "source_record": provenance.candidate(field_candidate(
+                "documento_principal_tipo", documento_principal_tipo, primary_source, primary_function, PRIMARY, primary_row,
+            ))["source_record"] if primary_row else None,
+        }
+        dashboard_row["v2_primary_document_identity"] = json.dumps(primary, ensure_ascii=False, sort_keys=True)
         rows.append(dashboard_row)
         divergence_rows.append(
             {
@@ -968,6 +1033,7 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
         "v2_objeto_resolution",
         "v2_vigencia_resolution",
         "v2_data_assinatura_resolution",
+        "v2_projected_fields",
     ]
     v2_path = output_dir / "dashboard_ready_v2_latest.csv"
     csv_writer.write_csv(rows, v2_path, columns=v2_columns)

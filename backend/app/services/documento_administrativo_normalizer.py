@@ -13,8 +13,6 @@ from app.output import csv_writer
 from app.services.act_normalizer import (
     DOC_CLASS_MEMORANDO,
     PUBLICATION_STATUS_GOLD,
-    _extract_signature_dates,
-    _normalize_date_token,
     classify_cooperation_snapshot,
 )
 from app.services.administrativo_field_policy import (
@@ -33,6 +31,11 @@ from app.services.semantic_states import (
     ClassificationState,
     DocumentFunctionState,
     SemanticState,
+)
+
+from app.services.temporal_date import (
+    DATE_TOKEN, adjudicate_signature, parse_document_date, signature_dates,
+    signature_field_result, signature_observations,
 )
 
 DATE_PATTERN = r"\d{1,2}(?:[./-]\d{1,2}[./-]\d{4}|\s+de\s+[A-Za-z\u00c0-\u00ff]+\s+de\s+\d{4})"
@@ -77,9 +80,6 @@ _ADMIN_DERIVED_RULES = {
 _ADMIN_DOCUMENT_RULES = {
     "origem": "administrativo.line_value.origem",
     "destino": "administrativo.line_value.destino",
-    "data": "administrativo.data.first_match",
-    "data_assinatura": "administrativo.assinatura.max_date",
-    "datas_assinatura": "administrativo.assinatura.all_dates",
     "assunto": "administrativo.assunto.line_or_title",
     "resumo": "administrativo.resumo.informative_sentences",
     "acao_solicitada": "administrativo.acao.marker",
@@ -168,12 +168,6 @@ def _institutional_addressees(text: str) -> list[tuple[str, str, int]]:
     return [(name, raw, text.index(raw, document.end())) for name, raw in dict.fromkeys(recipients)]
 
 
-def _extract_data(text: str) -> str:
-    # Legacy CSV contract; contextual resolution is deliberately confined to V2.
-    match = re.search(DATE_PATTERN, text, flags=re.IGNORECASE)
-    return _clean_spaces(match.group(0)) if match else ""
-
-
 def _date_context(prefix: str, suffix: str) -> str:
     """Recognize only explicit document datelines observed in the baseline.
 
@@ -181,7 +175,7 @@ def _date_context(prefix: str, suffix: str) -> str:
     Unknown places and free-standing dates require further evidence.
     """
     if re.fullmatch(r"\s*[.;]?\s*", suffix):
-        if re.fullmatch(r"\s*Data(?:\s+(?:do documento|de emiss[ãa]o))?\s*:\s*", prefix, re.I):
+        if re.fullmatch(r"\s*Data(?:\s+(?:do documento|de emiss[ãa]o|de elabora[cç][ãa]o))?\s*:\s*", prefix, re.I):
             return "document_label"
         if re.fullmatch(
             r"\s*(?:Bras[ií]lia(?:,\s*DF)?|Porto Velho|S[ãa]o Jos[eé] dos Campos)"
@@ -201,27 +195,44 @@ def _date_context(prefix: str, suffix: str) -> str:
 
 def _resolve_document_date(
     text: str, *, identity: DocumentIdentity, source_path: str | Path | None,
-    absent_state: FieldState,
+    absent_state: FieldState, tables: list | None = None,
 ) -> FieldResult:
-    """Resolve V2 data without positional, signature or process-year fallbacks."""
+    """Resolve document data without positional, signature or process-year fallbacks."""
     candidates = []
-    for match in re.finditer(DATE_PATTERN, text, re.I):
+    for match in re.finditer(DATE_TOKEN, text, re.I):
         start = text.rfind("\n", 0, match.start()) + 1
         end = text.find("\n", match.end())
         prefix = text[start:match.start()]
         suffix = text[match.end():end if end >= 0 else len(text)]
         context = _date_context(prefix, suffix)
-        value = _normalize_date_token(match.group())
+        value, precision = parse_document_date(match.group())
+        if precision != "dia" and context not in {"document_label", "city_date"}:
+            continue
         evidence = FieldEvidence(
             field_name="data", source_kind=SourceKind.DOCUMENT,
             source_document=identity, raw_evidence=match.group(),
-            rule_id=f"administrativo.data.{context}" if value else "administrativo.data.invalid_calendar_date",
+            rule_id=f"administrativo.data.{context}" if precision == "dia" else f"administrativo.data.precisao_{precision}",
             location=EvidenceLocation(
                 source_path=str(source_path) if source_path else None,
                 section=context, position=match.start(),
             ),
         )
-        candidates.append((value, context, evidence))
+        candidates.append((value if precision == "dia" else "", context, evidence))
+    for table_index, table in enumerate(tables or [], 1):
+        rows = table.get("rows", []) if isinstance(table, dict) else table
+        for row_index, row in enumerate(rows, 1):
+            if len(row) != 2 or _date_context(f"{_clean_spaces(row[0]).rstrip(':')}:", "") != "document_label":
+                continue
+            raw = _clean_spaces(row[1])
+            if not raw:
+                continue
+            value, precision = parse_document_date(raw)
+            candidates.append((value if precision == "dia" else "", "document_label", FieldEvidence(
+                field_name="data", source_kind=SourceKind.DOCUMENT, source_document=identity,
+                raw_evidence=raw, rule_id=f"administrativo.data.tabela.{precision}",
+                location=EvidenceLocation(source_path=str(source_path) if source_path else None,
+                                          table_index=table_index, row_index=row_index, column_index=2),
+            )))
     plausible = [c for c in candidates if c[0] and c[1] in {"document_label", "city_date"}]
     values = {c[0] for c in plausible}
     if len(values) == 1:
@@ -315,18 +326,6 @@ def _extract_acao_solicitada(text: str) -> str:
         match = re.search(pattern, text)
         if match:
             return _clean_spaces(match.group(0))[:350]
-    return ""
-
-
-def _extract_prazo(text: str) -> str:
-    for pattern in (
-        r"(?i)\bprazo\s+(?:de|para)?\s*.{0,80}",
-        r"(?i)\bat[eé]\s+" + DATE_PATTERN,
-        r"(?i)\bem\s+at[eé]\s+\d+\s+dias?",
-    ):
-        match = re.search(pattern, text)
-        if match:
-            return _clean_spaces(match.group(0))[:160]
     return ""
 
 
@@ -572,7 +571,16 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path, fallback_r
     if not destino:
         destino = " | ".join(dict.fromkeys(name for name, _, _ in _institutional_addressees(text)))
 
-    signature_dates = _extract_signature_dates(text)
+    dates = signature_dates(signature_observations(text))
+    identity = DocumentIdentity(process_id=processo)
+    data = _resolve_document_date(
+        text, identity=identity, source_path=json_path, absent_state=FieldState.NOT_EVALUATED,
+        tables=snapshot.get("tables"),
+    )
+    _, deadline = _resolve_action_and_deadline(
+        text, identity=identity, source_path=json_path,
+        action_absent_state=FieldState.NOT_EVALUATED, deadline_absent_state=FieldState.NOT_EVALUATED,
+    )
 
     return {
         "captured_at": _clean_spaces(collection.get("captured_at") or fallback_record.get("captured_at")),
@@ -583,13 +591,13 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path, fallback_r
         "funcao_administrativa": _classify_funcao(text),
         "origem": origem,
         "destino": destino,
-        "data": _extract_data(text),
-        "data_assinatura": max(signature_dates) if signature_dates else "",
-        "datas_assinatura": " | ".join(signature_dates),
+        "data": data.evidences[0].raw_evidence if data.value else "",
+        "data_assinatura": adjudicate_signature(dates),
+        "datas_assinatura": " | ".join(dates),
         "assunto": _extract_assunto(snapshot, text),
         "resumo": _extract_resumo(text),
         "acao_solicitada": _extract_acao_solicitada(text),
-        "prazo": _extract_prazo(text),
+        "prazo": deadline.value or "",
         "documentos_mencionados": _extract_documentos_mencionados(text, processo, documento),
         "selection_reason": _clean_spaces(collection.get("selection_reason") or fallback_record.get("selection_reason")),
         "classification_reason": _clean_spaces(analysis.get("classification_reason")),
@@ -706,10 +714,21 @@ def build_administrativo_v2_record(
                 section="enderecamento", position=position,
             ) for _, raw, position in addressees),
         )
+    observations = signature_observations(text)
     for field_name in _ADMIN_V2_FIELDS:
+        if field_name in {"data_assinatura", "datas_assinatura"}:
+            field = signature_field_result(
+                field_name, record.get(field_name, ""), observations, identity,
+                str(source_path) if source_path else None, "administrativo",
+                field_state_for_policy(field_policy_for_class(resolved_class, field_name),
+                                       value_present=False, acquisition=acquisition),
+            )
+            field_states[field_name] = field.state
+            fields.append(field)
+            continue
         if field_name == "data":
             field = _resolve_document_date(
-                text, identity=identity, source_path=source_path,
+                text, identity=identity, source_path=source_path, tables=snapshot.get("tables"),
                 absent_state=field_state_for_policy(
                     field_policy_for_class(resolved_class, field_name),
                     value_present=False, acquisition=acquisition,

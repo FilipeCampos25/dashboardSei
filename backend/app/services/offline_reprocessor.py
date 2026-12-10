@@ -62,9 +62,10 @@ _FAMILY_FIELDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_ACT_IDENTIFICATION_FIELDS = frozenset({
+_ACT_DETAILED_FIELDS = frozenset({
     "numero_acordo", "orgao_convenente", "orgao_convenente_nome", "orgao_convenente_sigla",
-    "orgao_intermediario", "unidade_responsavel",
+    "orgao_intermediario", "unidade_responsavel", "data_assinatura", "datas_assinatura",
+    "data_publicacao", "vigencia_raw", "vigencia_inicio", "vigencia_fim",
 })
 
 
@@ -429,21 +430,33 @@ def reprocess_snapshot(
                 from app.services.act_normalizer import build_act_v2_record
 
                 detailed = build_act_v2_record(legacy_record, dict(payload), source_path=relative_path, identity=identity)
-                fields = {field["field_name"]: field for field in detailed["fields"] if field["field_name"] in _ACT_IDENTIFICATION_FIELDS}
+                fields = {field["field_name"]: field for field in detailed["fields"] if field["field_name"] in _ACT_DETAILED_FIELDS}
                 record_v2["fields"] = list({**{field["field_name"]: field for field in record_v2["fields"]}, **fields}.values())
             elif resolved_family == "pt":
                 from app.services.pt_normalizer import build_pt_v2_record
 
                 detailed = build_pt_v2_record(legacy_record, dict(payload), {}, source_path=relative_path, identity=identity)
-                partner = next(field for field in detailed["fields"] if field["field_name"] == "parceiro")
-                record_v2["fields"] = [partner if field["field_name"] == "parceiro" else field for field in record_v2["fields"]]
+                fields = {field["field_name"]: field for field in detailed["fields"]}
+                record_v2["fields"] = [
+                    fields.get(field["field_name"], field) if field["field_name"] in {
+                        "parceiro", "data_assinatura", "datas_assinatura", "vigencia_raw", "vigencia_inicio", "vigencia_fim",
+                    } else field
+                    for field in record_v2["fields"]
+                ]
+                record_v2["fields"].extend(fields[name] for name in ("prazo_inicio", "prazo_fim") if name in fields)
+                if detailed["execution_entries"]:
+                    record_v2["execution_entries"] = detailed["execution_entries"]
             if resolved_family == "ted":
                 from app.services.ted_field_policy import apply_ted_field_policy
-                from app.services.ted_normalizer import _TED_IDENTITY_FIELDS, _classify_ted_payload, build_ted_field_result
+                from app.services.ted_normalizer import (
+                    _TED_FINANCIAL_SECTIONS, _TED_IDENTITY_FIELDS, _classify_ted_payload, build_ted_field_result,
+                )
 
                 diagnostics = [
                     {**item, "json_path": relative_path} for item in ted_diagnostics
-                    if item["field_name"] in (*_TED_IDENTITY_FIELDS, "valor_global")
+                    if item["field_name"] in (*_TED_IDENTITY_FIELDS, "valor_global", "data_assinatura", "datas_assinatura")
+                    or item["field_name"].startswith("vigencia_")
+                    or (item["field_name"] in _TED_FINANCIAL_SECTIONS and item["value"])
                 ]
                 function = _classify_ted_payload(dict(payload)).resolved_function
                 policies = apply_ted_field_policy(function, diagnostics)
@@ -455,6 +468,8 @@ def reprocess_snapshot(
                 record_v2["fields"] = [
                     fields.get(field["field_name"], field) for field in record_v2["fields"]
                 ]
+                existing = {field["field_name"] for field in record_v2["fields"]}
+                record_v2["fields"].extend(field for name, field in fields.items() if name not in existing)
                 record_v2["ted_field_diagnostics"] = diagnostics
         record_v2["identity"] = recovered["identity"]
         record_v2["acquisition_state"] = recovered["acquisition_state"]

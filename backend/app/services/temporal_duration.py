@@ -10,11 +10,11 @@ def add_inclusive_duration(start_iso: str, amount: int, unit: str) -> str:
         return ""
     try:
         base = date.fromisoformat(start_iso)
-        normalized_unit = " ".join(str(unit or "").lower().split())
-        if "ano" in normalized_unit:
+        normalized_unit = str(unit or "").strip().lower().replace("ê", "e")
+        if normalized_unit in {"ano", "anos"}:
             target_year = base.year + amount
             target = date(target_year, base.month, min(base.day, calendar.monthrange(target_year, base.month)[1]))
-        elif "mes" in normalized_unit:
+        elif normalized_unit in {"mes", "meses"}:
             month_index = base.month - 1 + amount
             target_year = base.year + month_index // 12
             target_month = month_index % 12 + 1
@@ -23,7 +23,7 @@ def add_inclusive_duration(start_iso: str, amount: int, unit: str) -> str:
                 target_month,
                 min(base.day, calendar.monthrange(target_year, target_month)[1]),
             )
-        elif "dia" in normalized_unit:
+        elif normalized_unit in {"dia", "dias"}:
             target = base + timedelta(days=amount)
         else:
             return ""

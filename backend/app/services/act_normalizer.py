@@ -4,7 +4,7 @@ import json
 import re
 import shutil
 import unicodedata
-from datetime import date, datetime, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -45,6 +45,12 @@ from app.services.semantic_states import (
     PublicationState,
     SemanticState,
 )
+
+from app.services.temporal_date import (
+    DATE_TOKEN, adjudicate_signature, complete_document_date, parse_document_date,
+    signature_dates as observed_signature_dates, signature_field_result, signature_observations,
+)
+from app.services.temporal_duration import add_inclusive_duration
 
 DOC_CLASS_ACT_FINAL = "act_final"
 DOC_CLASS_MEMORANDO = "memorando"
@@ -833,89 +839,11 @@ def _publish_act_alias(
 
 
 def _normalize_date_token(token: str) -> str:
-    raw = _clean_spaces(_prepare_text(token))
-    normalized = _normalize_text(raw)
-    if not normalized:
-        return ""
-
-    for pattern in (
-        r"(\d{4})-(\d{1,2})-(\d{1,2})",
-        r"(\d{1,2})/(\d{1,2})/(\d{4})",
-        r"(\d{1,2})\.(\d{1,2})\.(\d{4})",
-        r"(\d{1,2})-(\d{1,2})-(\d{4})",
-    ):
-        match = re.fullmatch(pattern, normalized)
-        if match:
-            try:
-                if pattern.startswith(r"(\d{4})"):
-                    return date(int(match.group(1)), int(match.group(2)), int(match.group(3))).isoformat()
-                return date(int(match.group(3)), int(match.group(2)), int(match.group(1))).isoformat()
-            except ValueError:
-                return ""
-
-    month_map = {
-        "jan": 1,
-        "janeiro": 1,
-        "fev": 2,
-        "fevereiro": 2,
-        "mar": 3,
-        "marco": 3,
-        "abr": 4,
-        "abril": 4,
-        "mai": 5,
-        "maio": 5,
-        "jun": 6,
-        "junho": 6,
-        "jul": 7,
-        "julho": 7,
-        "ago": 8,
-        "agosto": 8,
-        "set": 9,
-        "setembro": 9,
-        "out": 10,
-        "outubro": 10,
-        "nov": 11,
-        "novembro": 11,
-        "dez": 12,
-        "dezembro": 12,
-    }
-    textual = re.fullmatch(r"(\d{1,2})\s+de\s+([a-zc]+)\s+de\s+(\d{4})", normalized)
-    if textual:
-        month = month_map.get(textual.group(2), 0)
-        if month:
-            try:
-                return date(int(textual.group(3)), month, int(textual.group(1))).isoformat()
-            except ValueError:
-                return ""
-    return ""
-
-
-def _month_last_day(year: int, month: int) -> int:
-    if month == 12:
-        return 31
-    return (date(year, month + 1, 1) - date(year, month, 1)).days
+    return complete_document_date(token)
 
 
 def _add_duration(start_iso: str, raw_amount: str, raw_unit: str) -> str:
-    if not start_iso:
-        return ""
-    amount = int(raw_amount)
-    base = datetime.fromisoformat(start_iso)
-    unit = _normalize_text(raw_unit)
-    if "ano" in unit:
-        try:
-            target = base.replace(year=base.year + amount).date()
-        except ValueError:
-            target = base.replace(month=2, day=28, year=base.year + amount).date()
-        return (target - timedelta(days=1)).isoformat()
-    if "mes" in unit:
-        month_index = base.month - 1 + amount
-        year = base.year + month_index // 12
-        month = month_index % 12 + 1
-        day = min(base.day, _month_last_day(year, month))
-        target = date(year, month, day)
-        return (target - timedelta(days=1)).isoformat()
-    return ""
+    return add_inclusive_duration(start_iso, int(raw_amount), raw_unit)
 
 
 def _dedupe(values: Iterable[str]) -> List[str]:
@@ -928,26 +856,7 @@ def _dedupe(values: Iterable[str]) -> List[str]:
 
 
 def _extract_signature_dates(text: str) -> List[str]:
-    prepared = _prepare_text(text)
-    if not prepared:
-        return []
-    matches: List[str] = []
-    for pattern in (
-        rf"documento assinado eletronicamente .*? em {DATE_PATTERN}",
-        rf"assinad[oa].{{0,200}}?\bem\s+{DATE_PATTERN}",
-        rf"(?:bras[ií]lia(?:,\s*df)?|cidade)\s*,?\s*em\s+{DATE_PATTERN}",
-    ):
-        for match in re.finditer(pattern, prepared, flags=re.IGNORECASE | re.DOTALL):
-            token = match.group(1)
-            iso = _normalize_date_token(token)
-            if iso:
-                matches.append(iso)
-    return _dedupe(matches)
-
-
-def _extract_data_assinatura(snapshot: Dict[str, Any]) -> str:
-    signatures = _extract_signature_dates(str(snapshot.get("text", "") or ""))
-    return max(signatures) if signatures else ""
+    return observed_signature_dates(signature_observations(text))
 
 
 def _date_before(left: str, right: str) -> bool:
@@ -1010,7 +919,8 @@ def _extract_data_publicacao_info(snapshot: Dict[str, Any], data_assinatura: str
             iso = _normalize_date_token(token)
             if iso:
                 candidates.append((iso, match.start(1), token))
-    for publication_date, token_start, _ in sorted(candidates, key=lambda item: item[0]):
+    accepted = []
+    for publication_date, token_start, token in candidates:
         rejection = _publication_rejection_reason(
             text=text,
             token_start=token_start,
@@ -1020,7 +930,18 @@ def _extract_data_publicacao_info(snapshot: Dict[str, Any], data_assinatura: str
         if rejection:
             rejected_reasons.append(rejection)
             continue
-        return {"data_publicacao": publication_date, "warning": ""}
+        prefix = _normalize_text(text[max(0, token_start - 120):token_start])
+        if re.search(r"\b(?:aditivo|acordo anterior|instrumento anterior|portaria)\b[^.]{0,90}$", prefix):
+            rejected_reasons.append("data_publicacao_descartada_documento_relacionado")
+            continue
+        accepted.append((publication_date, token))
+    values = {value for value, _ in accepted}
+    if len(values) > 1:
+        return {"data_publicacao": "", "warning": "datas_publicacao_conflitantes",
+                "raw_value": " | ".join(dict.fromkeys(token for _, token in accepted))}
+    if accepted:
+        selected_date, token = accepted[0]
+        return {"data_publicacao": selected_date, "warning": "", "raw_value": token}
     return {"data_publicacao": "", "warning": "; ".join(_dedupe(rejected_reasons))}
 
 
@@ -1218,24 +1139,6 @@ def _extract_document_process(snapshot: Dict[str, Any]) -> str:
     return processes[0] if processes else ""
 
 
-def _extract_explicit_period(prepared: str) -> Tuple[str, str]:
-    match = re.search(
-        rf"(?:de|entre)\s+{DATE_PATTERN}\s+(?:a|ate|at[e\u00e9]|-)\s+{DATE_PATTERN}",
-        prepared,
-        flags=re.IGNORECASE,
-    )
-    if not match:
-        return ("", "")
-    start_iso = _normalize_date_token(match.group(1))
-    end_iso = _normalize_date_token(match.group(2))
-    return (start_iso, end_iso) if start_iso and end_iso else ("", "")
-
-
-def _extract_first_date_after_marker(prepared: str, marker: str) -> str:
-    match = re.search(rf"{re.escape(marker)}.{{0,160}}?{DATE_PATTERN}", prepared, flags=re.IGNORECASE | re.DOTALL)
-    return _normalize_date_token(match.group(1)) if match else ""
-
-
 def _extract_vigencia_raw(snapshot: Dict[str, Any]) -> str:
     text = str(snapshot.get("text", "") or "")
     section = _extract_section(
@@ -1280,215 +1183,83 @@ def resolve_act_vigencia(
     if not normalized:
         return result
 
-    explicit_start, explicit_end = _extract_explicit_period(prepared)
-    if explicit_start and explicit_end:
-        return {
-            **result,
-            "vigencia_inicio": explicit_start,
-            "vigencia_fim": explicit_end,
-            "field_source_vigencia": "clausula_vigencia_periodo_explicito",
-            "anchor": "data_explicita",
-        }
-
-    duration = re.search(r"(\d{1,3})\s*(?:\([^)]+\))?\s+(mes(?:es)?|anos?)", normalized, flags=re.IGNORECASE)
+    warnings = []
+    substantive = re.split(r"\b(?:podendo|prorrogacao|prazo de execucao)\b", normalized, maxsplit=1)[0]
+    duration = re.search(r"\b(\d{1,3})\s*(?:\([^)]+\))?\s+(mes(?:es)?|anos?|dias?)\b", substantive)
+    maximum = bool(re.search(r"\b(?:limitad[oa]s? a|por ate|de ate)\s+(?:ate\s+)?\d+\s", substantive))
     if duration:
-        result["amount"] = duration.group(1)
-        result["unit"] = duration.group(2)
+        result["amount"], result["unit"] = duration.groups()
+    interval = re.search(rf"\b(?:de|entre)\s+({DATE_TOKEN})\s+(?:a|ate|e|-)\s+({DATE_TOKEN})", substantive)
+    start_match = re.search(rf"\b(?:a partir de|a contar de|contados? de|inicio\s*:)\s*({DATE_TOKEN})", substantive)
+    end_match = re.search(rf"\b(?:ate|fim\s*:|termino\s*:)\s*({DATE_TOKEN})", substantive)
+    start_raw = interval[1] if interval else start_match[1] if start_match else ""
+    end_raw = interval[2] if interval else end_match[1] if end_match else ""
+    start = complete_document_date(start_raw) if start_raw else ""
+    end = complete_document_date(end_raw) if end_raw else ""
+    base = start
+    source = "clausula_vigencia_periodo_explicito" if interval or end else "clausula_vigencia_data_inicial_explicita"
+    anchor = "data_explicita" if start_raw or end_raw else ""
+    if start_raw and not start:
+        warnings.append(f"vigencia_inicio_precisao_{parse_document_date(start_raw)[1]}")
+    if end_raw and not end:
+        warnings.append(f"vigencia_fim_precisao_{parse_document_date(end_raw)[1]}")
 
-    start_match = re.search(
-        rf"(?:a partir de|a contar de|contados? de|contado da)\s+{DATE_PATTERN}",
-        prepared,
-        flags=re.IGNORECASE,
-    )
-    if start_match:
-        start_iso = _normalize_date_token(start_match.group(1))
-        if start_iso:
-            return {
-                **result,
-                "vigencia_inicio": start_iso,
-                "vigencia_fim": _add_duration(start_iso, result["amount"], result["unit"]) if duration else "",
-                "field_source_vigencia": "clausula_vigencia_data_inicial_explicita",
-                "anchor": "data_explicita",
-            }
-
-    if "assinatura" in normalized:
-        result["anchor"] = "assinatura"
-        source = "clausula_vigencia_ultima_assinatura" if "ultima assinatura" in normalized else "clausula_vigencia_assinatura"
-        if not data_assinatura:
-            return {**result, "warning": "vigencia_dependente_assinatura_sem_data"}
-        return {
-            **result,
-            "vigencia_inicio": data_assinatura,
-            "vigencia_fim": _add_duration(data_assinatura, result["amount"], result["unit"]) if duration else "",
-            "field_source_vigencia": source,
-        }
-
-    if "publicacao" in normalized or "diario oficial" in normalized or re.search(r"\bdou\b", normalized):
-        result["anchor"] = "publicacao"
-        if not data_publicacao:
-            data_publicacao = _extract_first_date_after_marker(prepared, "publicacao")
-        if not data_publicacao:
-            return {**result, "warning": "vigencia_dependente_publicacao_sem_data"}
-        if _date_before(data_publicacao, data_assinatura):
-            return {
-                **result,
-                "warning": "vigencia_dependente_publicacao_sem_data; data_publicacao_descartada_anterior_assinatura",
-            }
-        return {
-            **result,
-            "vigencia_inicio": data_publicacao,
-            "vigencia_fim": _add_duration(data_publicacao, result["amount"], result["unit"]) if duration else "",
-            "field_source_vigencia": "clausula_vigencia_publicacao",
-        }
-
-    normalized_other_dates = [_normalize_date_token(value) for value in (outras_datas or [])]
-    normalized_other_dates = [value for value in normalized_other_dates if value]
-    if duration and len(normalized_other_dates) == 1:
-        start_iso = normalized_other_dates[0]
-        return {
-            **result,
-            "vigencia_inicio": start_iso,
-            "vigencia_fim": _add_duration(start_iso, result["amount"], result["unit"]),
-            "field_source_vigencia": "clausula_vigencia_data_contextual",
-            "anchor": "data_contextual",
-        }
-
-    return result
-
-
-def _extract_vigencia_legacy(snapshot: Dict[str, Any]) -> Tuple[str, str, str, str]:
-    text = str(snapshot.get("text", "") or "")
-    section = _extract_section(
-        text,
-        (
-            r"(?:\d+\s*[.)-]\s*)?CL[\u00c1A]USULA\s+(?:NONA|S[\u00c9E]TIMA|OITAVA|QUINTA|D[\u00c9E]CIMA(?:\s+\w+)*)\s*[-–—]?\s*(?:DO\s+)?PRAZO(?:\s+E\s+VIG[\u00caE]NCIA)?",
-            r"(?:\d+\s*[.)-]\s*)?CL[\u00c1A]USULA\s+.*?\s*[-–—]?\s*(?:DA|DO)\s+VIG[\u00caE]NCIA",
-            r"\bPRAZO\s+E\s+VIG[\u00caE]NCIA\b",
-            r"\bPRAZO\s+DE\s+VIG[\u00caE]NCIA\b",
-            r"\bVIG[\u00caE]NCIA\b\s*:",
-        ),
-    )
-    if not section:
-        section = _extract_focus_window(
-            text,
-            (
-                r"\bPRAZO\s+DE\s+VIG[\u00caE]NCIA\b",
-                r"\bPRAZO\s+E\s+VIG[\u00caE]NCIA\b",
-                r"\bVIG[\u00caE]NCIA\b",
-            ),
-        )
-        if not section:
-            return ("", "", "", "")
-
-    prepared = _prepare_text(section)
-    explicit_start, explicit_end = _extract_explicit_period(prepared)
-    if explicit_start and explicit_end:
-        return (explicit_start, explicit_end, "clausula_vigencia_periodo_explicito", "")
-
-    normalized = _normalize_text(prepared)
-    duration = re.search(r"(\d{1,3})\s*(?:\([^)]+\))?\s+(mes(?:es)?|anos?)", normalized, flags=re.IGNORECASE)
-
-    start_match = re.search(
-        rf"(?:a partir de|a contar de|contados? de|contado da)\s+{DATE_PATTERN}",
-        prepared,
-        flags=re.IGNORECASE,
-    )
-    if start_match:
-        start_iso = _normalize_date_token(start_match.group(1))
-        if not start_iso:
-            return ("", "", "", "")
-        if duration:
-            end_iso = _add_duration(start_iso, duration.group(1), duration.group(2))
-            return (start_iso, end_iso, "clausula_vigencia_data_inicial_explicita", "")
-        return (start_iso, "", "clausula_vigencia_data_inicial_explicita", "")
-
-    if "assinatura" in normalized:
-        signatures = _extract_signature_dates(text)
-        start_iso = max(signatures) if signatures else ""
-        if not start_iso:
-            return ("", "", "", "vigencia_dependente_assinatura_sem_data")
-        if duration:
-            end_iso = _add_duration(start_iso, duration.group(1), duration.group(2))
-            source = "clausula_vigencia_ultima_assinatura" if "ultima assinatura" in normalized else "clausula_vigencia_assinatura"
-            return (start_iso, end_iso, source, "")
-        source = "clausula_vigencia_ultima_assinatura" if "ultima assinatura" in normalized else "clausula_vigencia_assinatura"
-        return (start_iso, "", source, "")
-
-    if "publicacao" in normalized:
-        publication_date = _extract_first_date_after_marker(prepared, "publicacao")
-        if not publication_date:
-            return ("", "", "", "vigencia_dependente_publicacao_sem_data")
-        signatures = _extract_signature_dates(text)
-        signature_date = max(signatures) if signatures else ""
-        if _date_before(publication_date, signature_date):
-            return (
-                "",
-                "",
-                "",
-                "vigencia_dependente_publicacao_sem_data; data_publicacao_descartada_anterior_assinatura",
-            )
-        if duration:
-            end_iso = _add_duration(publication_date, duration.group(1), duration.group(2))
-            return (publication_date, end_iso, "clausula_vigencia_publicacao_explicita", "")
-        return (publication_date, "", "clausula_vigencia_publicacao_explicita", "")
-
-    return ("", "", "", "")
-
-
-def _extract_vigencia(snapshot: Dict[str, Any]) -> Tuple[str, str, str, str]:
-    raw = _extract_vigencia_raw(snapshot)
-    data_assinatura = _extract_data_assinatura(snapshot)
-    resolved = resolve_act_vigencia(
-        raw,
-        data_assinatura=data_assinatura,
-        data_publicacao=_extract_data_publicacao(snapshot, data_assinatura=data_assinatura),
-        outras_datas=_extract_signature_dates(str(snapshot.get("text", "") or "")),
-    )
-    return (
-        resolved["vigencia_inicio"],
-        resolved["vigencia_fim"],
-        resolved["field_source_vigencia"],
-        resolved["warning"],
-    )
-
-
-def _extract_vigencia_rule(snapshot: Dict[str, Any]) -> Dict[str, str]:
-    text = str(snapshot.get("text", "") or "")
-    section = _extract_section(
-        text,
-        (
-            r"(?:\d+\s*[.)-]\s*)?CL[\u00c1A]USULA\s+(?:NONA|S[\u00c9E]TIMA|OITAVA|QUINTA|D[\u00c9E]CIMA(?:\s+\w+)*)\s*[-–—]?\s*(?:DO\s+)?PRAZO(?:\s+E\s+VIG[\u00caE]NCIA)?",
-            r"(?:\d+\s*[.)-]\s*)?CL[\u00c1A]USULA\s+.*?\s*[-–—]?\s*(?:DA|DO)\s+VIG[\u00caE]NCIA",
-            r"\bPRAZO\s+E\s+VIG[\u00caE]NCIA\b",
-            r"\bPRAZO\s+DE\s+VIG[\u00caE]NCIA\b",
-            r"\bVIG[\u00caE]NCIA\b\s*:",
-        ),
-    )
-    if not section:
-        section = _extract_focus_window(
-            text,
-            (
-                r"\bPRAZO\s+DE\s+VIG[\u00caE]NCIA\b",
-                r"\bPRAZO\s+E\s+VIG[\u00caE]NCIA\b",
-                r"\bVIG[\u00caE]NCIA\b",
-            ),
-        )
-    normalized = _normalize_text(section)
-    if not normalized:
-        return {"amount": "", "unit": "", "anchor": ""}
-
-    duration = re.search(r"(\d{1,3})\s*(?:\([^)]+\))?\s+(mes(?:es)?|anos?)", normalized, flags=re.IGNORECASE)
-    anchor = ""
-    if "publicacao" in normalized:
-        anchor = "publicacao"
-    elif "assinatura" in normalized:
+    expression = r"(?:a partir|a contar|contad[oa]s?|na data)\s+d[ae]\s+(?:data\s+d[ae]\s+)?(?:sua\s+)?"
+    related = r"(?!\s+d[eo]\s+(?:termo\s+)?(?:aditivo|instrumento anterior|acordo anterior|portaria))"
+    signature_anchor = bool(re.search(expression + r"(?:ultima\s+)?assinatura\b" + related, substantive))
+    publication_anchor = bool(re.search(expression + r"(?:publicacao|diario oficial|dou)\b" + related, substantive))
+    ambiguous_anchor = (signature_anchor and publication_anchor) or bool(re.search(
+        r"\bassinatura\s+ou\s+(?:d[ae]\s+)?publicacao\b", substantive,
+    ))
+    if ambiguous_anchor:
+        warnings.append("vigencia_data_base_ambigua")
+        base = ""
+    elif signature_anchor:
         anchor = "assinatura"
-    elif re.search(r"\ba partir de\b|\ba contar de\b", normalized):
-        anchor = "data_explicita"
+        last_explicit = "ultima assinatura" in substantive
+        source = "clausula_vigencia_ultima_assinatura" if last_explicit else "clausula_vigencia_assinatura"
+        base = complete_document_date(data_assinatura)
+        if not base:
+            warnings.append("vigencia_dependente_assinatura_sem_data")
+    elif publication_anchor:
+        anchor = "publicacao"
+        source = "clausula_vigencia_publicacao"
+        base = complete_document_date(data_publicacao)
+        if not base:
+            warnings.append("vigencia_dependente_publicacao_sem_data")
+        elif _date_before(base, data_assinatura):
+            base = ""
+            warnings.extend(("vigencia_dependente_publicacao_sem_data", "data_publicacao_descartada_anterior_assinatura"))
+    elif duration and not start_raw:
+        warnings.append("vigencia_prazo_sem_data_base")
+    if duration and not int(duration[1]):
+        warnings.append("vigencia_prazo_invalido")
+    if maximum:
+        warnings.append("vigencia_prazo_maximo")
+
+    calculated_end = _add_duration(base, *duration.groups()) if base and duration and not maximum else ""
+    if start and base and start != base:
+        warnings.append(f"vigencia_inicio_divergente:explicita={start},calculada={base}")
+    if end and calculated_end and end != calculated_end:
+        warnings.append(f"vigencia_fim_divergente:explicita={end},calculada={calculated_end}")
+
+    resolved_start = start or (base if not start_raw else "")
+    resolved_end = end or (calculated_end if not end_raw else "")
+    if _date_before(resolved_end, resolved_start):
+        warnings.append("vigencia_fim_anterior_ao_inicio")
+        resolved_start = resolved_end = ""
     return {
-        "amount": duration.group(1) if duration else "",
-        "unit": duration.group(2) if duration else "",
+        **result,
+        "vigencia_inicio": resolved_start,
+        "vigencia_fim": resolved_end,
+        "field_source_vigencia": source if resolved_start or resolved_end else "",
+        "warning": "; ".join(warnings),
         "anchor": anchor,
+        "inicio_explicito": start_raw,
+        "fim_explicito": end_raw,
+        "marco_calculo": base,
+        "inicio_calculado": base if anchor in {"assinatura", "publicacao"} else "",
+        "fim_calculado": calculated_end,
     }
 
 
@@ -2211,15 +1982,6 @@ def _field_or_missing(
     )
 
 
-def _vigencia_source_type(field_source_vigencia: str) -> str:
-    normalized = _normalize_text(field_source_vigencia)
-    if "assinatura" in normalized or "publicacao" in normalized or "prazo" in normalized:
-        return SOURCE_DERIVED
-    if normalized:
-        return SOURCE_DOCUMENT_TEXT
-    return SOURCE_MISSING
-
-
 def _gestao_contract_field(record: Dict[str, Any], field_name: str) -> Dict[str, Any]:
     result = (record.get("_gestao_results", {}) or {}).get(field_name, {})
     state = result.get("state", FieldState.ABSENT)
@@ -2241,9 +2003,38 @@ def _gestao_contract_field(record: Dict[str, Any], field_name: str) -> Dict[str,
 
 def _build_contract_fields(record: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     vigencia_source = _clean_spaces(str(record.get("field_source_vigencia", "") or ""))
-    vigencia_source_type = _vigencia_source_type(vigencia_source)
-    vigencia_confidence = CONFIDENCE_MEDIUM if vigencia_source_type == SOURCE_DERIVED else CONFIDENCE_HIGH
     vigencia_warning = _clean_spaces(str(record.get("vigencia_warning", "") or ""))
+    temporal_resolution = record.get("_temporal_resolution", {})
+
+    def endpoint(name: str, endpoint_key: str) -> Dict[str, Any]:
+        value = str(record.get(name, "") or "")
+        declaration = temporal_resolution.get(f"{endpoint_key}_explicito", "")
+        derived = bool(value and not declaration)
+        basis = temporal_resolution.get("marco_calculo", "")
+        raw = str(record.get("vigencia_raw", "") or "")
+        field = _field_or_missing(
+            value=value, raw_value=raw, warning=vigencia_warning,
+            source_type=SOURCE_DERIVED if derived else SOURCE_DOCUMENT_TEXT,
+            confidence=CONFIDENCE_MEDIUM if derived else CONFIDENCE_HIGH,
+            rule_id=vigencia_source or "act.vigencia.missing",
+        )
+        if raw and (value or vigencia_warning):
+            field["evidence"] = f"{raw} | marco: {basis}" if derived else raw
+            if not value:
+                field["field_state"] = (
+                    FieldState.CONFLICT if "vigencia_fim_anterior_ao_inicio" in vigencia_warning
+                    else FieldState.UNRESOLVED
+                ).value
+                field["source_type"] = SOURCE_DOCUMENT_TEXT
+            alternative = temporal_resolution.get(f"{endpoint_key}_calculado", "")
+            if declaration and alternative:
+                field["evidences"] = [
+                    {"source_type": SOURCE_DOCUMENT_TEXT, "raw_value": declaration,
+                     "rule_id": f"act.vigencia.{endpoint_key}.explicito"},
+                    {"source_type": SOURCE_DERIVED, "raw_value": f"{raw} | marco: {basis} | resultado: {alternative}",
+                     "rule_id": f"act.vigencia.{endpoint_key}.calculado"},
+                ]
+        return field
     numero_field = _field_or_missing(
             value=str(record.get("numero_acordo", "") or ""),
             raw_value=str(record.get("numero_acordo_raw", "") or ""),
@@ -2256,6 +2047,18 @@ def _build_contract_fields(record: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     numero_field["evidences"] = record.get("numero_acordo_evidences", []) or []
     if record.get("_numero_acordo_state"):
         numero_field["field_state"] = record["_numero_acordo_state"]
+    publication = record.get("_publication_evidence", {})
+    publication_field = _field_or_missing(
+        value=str(record.get("data_publicacao", "") or ""),
+        raw_value=publication.get("raw_value", ""),
+        source_type=SOURCE_DOCUMENT_TEXT,
+        confidence=CONFIDENCE_MEDIUM,
+        rule_id="act.data_publicacao.publicacao",
+        warning=publication.get("warning", ""),
+    )
+    if publication.get("warning") == "datas_publicacao_conflitantes":
+        publication_field.update(field_state=FieldState.CONFLICT.value, evidence=publication["raw_value"],
+                                 source_type=SOURCE_DOCUMENT_TEXT)
     report_result = record.get("_relatorio_encerramento_result", {})
     report_state = report_result.get("state", FieldState.NOT_EVALUATED)
     report_field = make_field(
@@ -2275,12 +2078,7 @@ def _build_contract_fields(record: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             confidence=CONFIDENCE_MEDIUM,
             rule_id="act.data_assinatura.assinaturas_eletronicas",
         ),
-        "data_publicacao": _field_or_missing(
-            value=str(record.get("data_publicacao", "") or ""),
-            source_type=SOURCE_DOCUMENT_TEXT,
-            confidence=CONFIDENCE_MEDIUM,
-            rule_id="act.data_publicacao.publicacao",
-        ),
+        "data_publicacao": publication_field,
         "vigencia_raw": _field_or_missing(
             value=str(record.get("vigencia_raw", "") or ""),
             source_type=SOURCE_DOCUMENT_TEXT,
@@ -2288,38 +2086,10 @@ def _build_contract_fields(record: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             rule_id="act.vigencia.raw",
             warning=vigencia_warning,
         ),
-        "vigencia_inicio": _field_or_missing(
-            value=str(record.get("vigencia_inicio", "") or ""),
-            raw_value=str(record.get("vigencia_raw", "") or ""),
-            source_type=vigencia_source_type,
-            confidence=vigencia_confidence,
-            rule_id=vigencia_source or "act.vigencia.missing",
-            warning=vigencia_warning,
-        ),
-        "vigencia_fim": _field_or_missing(
-            value=str(record.get("vigencia_fim", "") or ""),
-            raw_value=str(record.get("vigencia_raw", "") or ""),
-            source_type=vigencia_source_type,
-            confidence=vigencia_confidence,
-            rule_id=vigencia_source or "act.vigencia.missing",
-            warning=vigencia_warning,
-        ),
-        "data_inicio_vigencia": _field_or_missing(
-            value=str(record.get("data_inicio_vigencia", "") or ""),
-            raw_value=str(record.get("vigencia_raw", "") or ""),
-            source_type=vigencia_source_type,
-            confidence=vigencia_confidence,
-            rule_id=vigencia_source or "act.vigencia.missing",
-            warning=vigencia_warning,
-        ),
-        "data_fim_vigencia": _field_or_missing(
-            value=str(record.get("data_fim_vigencia", "") or ""),
-            raw_value=str(record.get("vigencia_raw", "") or ""),
-            source_type=vigencia_source_type,
-            confidence=vigencia_confidence,
-            rule_id=vigencia_source or "act.vigencia.missing",
-            warning=vigencia_warning,
-        ),
+        "vigencia_inicio": endpoint("vigencia_inicio", "inicio"),
+        "vigencia_fim": endpoint("vigencia_fim", "fim"),
+        "data_inicio_vigencia": endpoint("data_inicio_vigencia", "inicio"),
+        "data_fim_vigencia": endpoint("data_fim_vigencia", "fim"),
         "orgao_convenente": _field_or_missing(
             value=str(record.get("orgao_convenente", "") or ""),
             raw_value=(record.get("party_extraction", {}).get("selected_counterparty") or {}).get("raw_name", ""),
@@ -2468,6 +2238,16 @@ def build_act_v2_record(
             )
         )
 
+    if record.get("vigencia_raw") or record.get("datas_assinatura"):
+        text = str((payload.get("snapshot") or {}).get("text", "") or "")
+        observations = signature_observations(text)
+        field_results = [field for field in field_results if field.field_name != "data_assinatura"]
+        field_results.extend(
+            signature_field_result(
+                name, record.get(name, ""), observations, identity, resolved_source_path, "act",
+            ) for name in ("data_assinatura", "datas_assinatura")
+        )
+
     adapted = adapt_legacy_record(
         {
             **record,
@@ -2595,6 +2375,8 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
     numero_evidences: List[Dict[str, Any]] = []
     numero_state = ""
     data_publicacao_warning = ""
+    publicacao_info: Dict[str, str] = {}
+    resolved_vigencia: Dict[str, str] = {}
     party_extraction: Dict[str, Any] = {
         "candidates": [],
         "internal_party": None,
@@ -2617,12 +2399,16 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         numero_state = str(numero_result.get("state", ""))
         numero_warning = str(numero_result.get("warning", "") or "")
         signature_dates = _extract_signature_dates(str(snapshot.get("text", "") or ""))
-        data_assinatura = max(signature_dates) if signature_dates else ""
+        vigencia_raw = _extract_vigencia_raw(snapshot)
+        last_explicit = bool(re.search(
+            r"\b(?:a partir|a contar|contad[oa]s?) da (?:data da )?ultima assinatura\b",
+            _normalize_text(vigencia_raw),
+        ))
+        data_assinatura = adjudicate_signature(signature_dates, last_explicit=last_explicit)
         datas_assinatura = " | ".join(signature_dates)
         publicacao_info = _extract_data_publicacao_info(snapshot, data_assinatura=data_assinatura)
         data_publicacao = publicacao_info["data_publicacao"]
         data_publicacao_warning = publicacao_info["warning"]
-        vigencia_raw = _extract_vigencia_raw(snapshot)
         resolved_vigencia = resolve_act_vigencia(
             vigencia_raw,
             data_assinatura=data_assinatura,
@@ -2633,6 +2419,8 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         data_fim_vigencia = resolved_vigencia["vigencia_fim"]
         field_source_vigencia = resolved_vigencia["field_source_vigencia"]
         vigencia_warning = resolved_vigencia["warning"]
+        if not data_assinatura and len(signature_dates) > 1:
+            vigencia_warning = "; ".join(filter(None, (vigencia_warning, "assinaturas_ambiguas")))
         vigencia_rule = {
             "amount": resolved_vigencia["amount"],
             "unit": resolved_vigencia["unit"],
@@ -2727,6 +2515,8 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path) -> Dict[st
         "vigencia_rule_unit": vigencia_rule.get("unit", ""),
         "vigencia_rule_anchor": vigencia_rule.get("anchor", ""),
         "vigencia_warning": vigencia_warning,
+        "_temporal_resolution": resolved_vigencia,
+        "_publication_evidence": publicacao_info,
         "validation_warning": validation_warning,
         "has_internal_context": bool(analysis.get("has_internal_context")),
         "process_alignment_status": analysis.get("process_alignment_status", ""),

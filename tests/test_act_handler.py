@@ -364,7 +364,7 @@ class ACTHandlerTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["requested_type"], "memorando")
             self.assertEqual(rows[0]["publication_status"], "published_gold")
-            self.assertEqual(rows[0]["data_assinatura"], "2023-06-14")
+            self.assertEqual(rows[0]["data_assinatura"], "")
             self.assertEqual(rows[0]["datas_assinatura"], "2023-06-07 | 2023-06-14")
         finally:
             shutil.rmtree(output_dir, ignore_errors=True)

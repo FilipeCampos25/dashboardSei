@@ -83,6 +83,7 @@ OVERVIEW_COLUMNS = [
     "v2_objeto_resolution",
     "v2_vigencia_resolution",
     "v2_data_assinatura_resolution",
+    "v2_projected_fields",
 ]
 
 PT_DETAIL_COLUMNS = [

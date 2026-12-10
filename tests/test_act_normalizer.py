@@ -722,10 +722,11 @@ class ACTNormalizerTests(unittest.TestCase):
 
         record = build_normalized_record(payload, Path("acordo_cooperacao_tecnica_60090.001292_2025-24.json"))
         self.assertEqual(record["numero_acordo"], "1-2025/mb/diger")
-        self.assertEqual(record["data_inicio_vigencia"], "2025-11-05")
-        self.assertEqual(record["data_fim_vigencia"], "2030-11-04")
+        self.assertEqual(record["data_assinatura"], "")
+        self.assertEqual(record["data_inicio_vigencia"], "")
+        self.assertEqual(record["data_fim_vigencia"], "")
         self.assertIn("marinha do brasil", record["orgao_convenente"].lower())
-        self.assertEqual(record["field_source_vigencia"], "clausula_vigencia_assinatura")
+        self.assertIn("vigencia_dependente_assinatura_sem_data", record["validation_warning"])
 
     def test_build_normalized_record_extracts_objeto_outside_first_clause(self) -> None:
         payload = {

@@ -28,7 +28,7 @@ class AdministrativoDateTests(unittest.TestCase):
     def test_old_law_first_cannot_win_by_position(self):
         text = "Lei nº 1, de 15 de março de 1989.\nBrasília, 20 de agosto de 2020."
         legacy, _, fields = self.resolve(text)
-        self.assertEqual("15 de março de 1989", legacy["data"])
+        self.assertEqual("20 de agosto de 2020", legacy["data"])
         result = fields["data"]
         self.assertEqual("2020-08-20", result.value)
         self.assertIs(FieldState.PRESENT, result.state)

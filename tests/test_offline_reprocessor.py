@@ -101,6 +101,45 @@ class OfflineReprocessorTests(unittest.TestCase):
                 self.assertEqual(evidence["location"]["source_path"], envelope["source_artifact"])
             self.assertEqual(_digest(source), before)
 
+    def test_ted_replay_keeps_evidence_for_textual_financial_sections(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            source = root / "synthetic_ted.json"
+            source.write_text(json.dumps({
+                "document_type": "ted",
+                "processo": "TESTE-TED",
+                "collection": {"document_id": "42"},
+                "snapshot": {
+                    "text": (
+                        "TERMO DE EXECUÇÃO DESCENTRALIZADA N° 1/2026\n"
+                        "Valor global: R$ 450,01.\n"
+                        "8. Cronograma de desembolso\nNovembro/2026: 100,01\n"
+                        "9. Plano de aplicação\nServiços: 350,00\n"
+                        "10. Aprovação"
+                    ),
+                },
+            }), encoding="utf-8")
+            result = module.reprocess_snapshot(source, root / "derived")
+            self.assertEqual(result.status, "processed", result.reason)
+            record = json.loads(result.output.read_text(encoding="utf-8"))["record"]
+            fields = {field["field_name"]: field for field in record["fields"]}
+            diagnostics = {item["field_name"]: item for item in record["ted_field_diagnostics"]}
+            for name, heading, value in (
+                ("cronograma_desembolso", "8. Cronograma de desembolso", "Novembro/2026: 100,01"),
+                ("plano_aplicacao", "9. Plano de aplicação", "Serviços: 350,00"),
+            ):
+                with self.subTest(field=name):
+                    self.assertEqual((fields[name]["state"], fields[name]["value"]), ("PRESENT", value))
+                    self.assertEqual(len(fields[name]["evidences"]), 1)
+                    evidence = fields[name]["evidences"][0]
+                    self.assertEqual(evidence["raw_evidence"], f"{heading} {value}")
+                    self.assertEqual(evidence["source_document"], record["identity"])
+                    self.assertEqual(evidence["rule_id"], f"ted.{name}.text")
+                    self.assertEqual(diagnostics[name]["source"], "snapshot.text")
+                    self.assertEqual(diagnostics[name]["json_path"], source.name)
+                    self.assertIsNone(evidence["location"])
+            self.assertEqual(fields["valor_global"]["value"], "450.01")
+
     def test_ted_replay_has_scoped_instrument_fields_and_preserves_document_identity(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
             root = Path(temporary)

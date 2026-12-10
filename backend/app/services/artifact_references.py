@@ -21,6 +21,8 @@ REFERENCE_FIELDS = frozenset({
 })
 EMBEDDED_REFERENCE_FIELDS = frozenset({
     "normalization_contract", "v2_primary_document_identity", "evidence", "evidences",
+    "v2_numero_resolution", "v2_parceiro_resolution", "v2_objeto_resolution",
+    "v2_vigencia_resolution", "v2_data_assinatura_resolution", "v2_projected_fields",
 })
 
 

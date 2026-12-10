@@ -49,7 +49,7 @@ class AdministrativoProvenanceTests(unittest.TestCase):
             legacy, payload, source_path="candidates/administrativo.json"
         ))
 
-        self.assertEqual("12/03/1989", legacy["data"])
+        self.assertEqual("", legacy["data"])
         self.assertIsNone(fields["data"].value)
         self.assertIs(fields["data"].state, FieldState.UNRESOLVED)
         self.assertIs(fields["data"].evidences[0].source_kind, SourceKind.DOCUMENT)

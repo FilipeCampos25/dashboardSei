@@ -20,6 +20,7 @@ from app.services.pt_normalizer import (
     PERIOD_CLASS_RELATIVE_SIGNATURE,
     PERIOD_SOURCE_DIRECT,
     PERIOD_SOURCE_NOISE,
+    PERIOD_SOURCE_RELATIVE,
     PERIOD_SOURCE_SIGNATURE,
     PUBLICATION_STATUS_GOLD,
     PUBLICATION_STATUS_SILVER,
@@ -276,8 +277,10 @@ class PTNormalizerTests(unittest.TestCase):
         )
         preview = {"parceiro": "MB-EMA", "vigencia": "60 meses", "objeto": "execucao colaborativa de atividades"}
         record = build_normalized_record(payload, preview, Path("plano_trabalho_60090.001292_2025-24.json"))
-        self.assertEqual(record["vigencia_inicio"], "2025-11-05")
-        self.assertEqual(record["vigencia_fim"], "2030-11-05")
+        self.assertEqual(record["vigencia_inicio"], "")
+        self.assertEqual(record["vigencia_fim"], "")
+        self.assertEqual(record["prazo_inicio"], "2025-11-05")
+        self.assertEqual(record["prazo_fim"], "2030-11-05")
         self.assertEqual(record["period_source"], PERIOD_SOURCE_DIRECT)
         self.assertTrue(record["metas_raw"])
         self.assertTrue(record["acoes_raw"])
@@ -301,7 +304,7 @@ class PTNormalizerTests(unittest.TestCase):
             8. PREVISAO DE INICIO E TERMINO:
             O presente plano de trabalho vigorara pelo prazo de 60 (sessenta) meses,
             a partir da data de sua assinatura.
-            Brasilia, 5 de fevereiro de 2022.
+            Documento assinado eletronicamente por Pessoa Um, em 5 de fevereiro de 2022.
             """,
             extraction_mode="pdf_ocr",
         )
@@ -321,7 +324,7 @@ class PTNormalizerTests(unittest.TestCase):
         self.assertEqual(record["normalization_status"], "completo_padronizado")
         self.assertEqual(record["publication_status"], PUBLICATION_STATUS_GOLD)
 
-    def test_pdf_ocr_assinatura_com_dia_degradado_por_ocr(self) -> None:
+    def test_pdf_ocr_dateline_degradada_nao_comprova_assinatura(self) -> None:
         payload = _payload(
             "60090.000692/2021-99",
             """
@@ -344,10 +347,10 @@ class PTNormalizerTests(unittest.TestCase):
             "objeto": "concessao de estagio obrigatorio",
         }
         record = build_normalized_record(payload, preview, Path("plano_trabalho_60090.000692_2021-99.json"))
-        self.assertEqual(record["vigencia_inicio"], "2022-02-25")
-        self.assertEqual(record["vigencia_fim"], "2027-02-24")
-        self.assertEqual(record["period_source"], PERIOD_SOURCE_SIGNATURE)
-        self.assertEqual(record["publication_status"], PUBLICATION_STATUS_GOLD)
+        self.assertEqual(record["data_assinatura"], "")
+        self.assertEqual(record["vigencia_inicio"], "")
+        self.assertEqual(record["vigencia_fim"], "")
+        self.assertEqual(record["publication_status"], PUBLICATION_STATUS_SILVER)
 
     def test_html_dom_assinatura_eletronica(self) -> None:
         payload = _payload(
@@ -450,10 +453,12 @@ class PTNormalizerTests(unittest.TestCase):
         }
         record = build_normalized_record(payload, preview, Path("plano_trabalho_61074.007095_2020-75.json"))
         self.assertIn("Estado-Maior da Armada", record["parceiro"])
-        self.assertEqual(record["vigencia_inicio"], "2020-10-01")
-        self.assertEqual(record["vigencia_fim"], "2025-10-31")
+        self.assertEqual(record["vigencia_inicio"], "")
+        self.assertEqual(record["vigencia_fim"], "")
+        self.assertEqual(record["prazo_inicio_raw"], "out 2020")
+        self.assertEqual(record["prazo_fim_raw"], "out 2025")
         self.assertTrue(record["acoes_raw"])
-        self.assertEqual(record["normalization_status"], "completo_padronizado")
+        self.assertEqual(record["normalization_status"], "parcial_padronizado")
 
     def test_tabela_execucao_com_titulo_antes_do_cabecalho(self) -> None:
         payload = _payload(
@@ -462,7 +467,7 @@ class PTNormalizerTests(unittest.TestCase):
             PLANO DE TRABALHO - PT.
             Participe 2: Visiona Tecnologia Espacial S/A CNPJ 00.000.000/0001-00.
             OBJETO: execucao da cooperacao tecnica e operacional entre as participes.
-            Periodo de Execucao AGO/2023 a AGO/2026.
+            Periodo de Execucao 01/08/2023 a 31/08/2026.
             """,
             tables=[
                 {
@@ -496,7 +501,7 @@ class PTNormalizerTests(unittest.TestCase):
             PLANO DE TRABALHO.
             Participe 2: CPRM CNPJ 00.000.000/0001-00.
             OBJETO: intercambio de informacoes para monitoramento hidrometeorologico.
-            Periodo de Execucao MAR/2023 a MAR/2028.
+            Periodo de Execucao 01/03/2023 a 31/03/2028.
             """,
             tables=[
                 {
@@ -609,12 +614,12 @@ class PTNormalizerTests(unittest.TestCase):
             "objeto": "execucao de atividades entre o INPE e CENSIPAM",
         }
         record = build_normalized_record(payload, preview, Path("plano_trabalho_60090.000702_2025-10.json"))
-        self.assertEqual(record["vigencia_inicio"], "2025-06-01")
-        self.assertEqual(record["vigencia_fim"], "2030-06-30")
+        self.assertEqual(record["vigencia_inicio"], "")
+        self.assertEqual(record["vigencia_fim"], "")
         self.assertEqual(record["prazo_inicio_raw"], "junho/2025")
         self.assertEqual(record["prazo_fim_raw"], "junho/2030")
         self.assertEqual(record["period_source"], PERIOD_SOURCE_DIRECT)
-        self.assertEqual(record["publication_status"], PUBLICATION_STATUS_GOLD)
+        self.assertEqual(record["publication_status"], PUBLICATION_STATUS_SILVER)
 
     def test_placeholder_nao_conta_como_periodo_valido(self) -> None:
         payload = _payload(
@@ -683,7 +688,7 @@ class PTNormalizerTests(unittest.TestCase):
         self.assertEqual(record["classification_reason"], CLASSIFICATION_REASON_MINUTA_DOCUMENTACAO)
         self.assertEqual(record["publication_status"], PUBLICATION_STATUS_SILVER)
 
-    def test_periodo_relativo_usa_assinatura_como_ancora(self) -> None:
+    def test_periodo_relativo_se_abstem_com_assinaturas_em_dias_distintos(self) -> None:
         payload = _payload(
             "60090.000269/2020-16",
             """
@@ -705,11 +710,11 @@ class PTNormalizerTests(unittest.TestCase):
             "objeto": "integracao de esforcos",
         }
         record = build_normalized_record(payload, preview, Path("plano_trabalho_60090.000269_2020-16.json"))
-        self.assertEqual(record["data_assinatura"], "2021-12-20")
+        self.assertEqual(record["data_assinatura"], "")
         self.assertEqual(record["datas_assinatura"], "2021-12-14 | 2021-12-20")
-        self.assertEqual(record["prazo_inicio"], "2021-12-20")
-        self.assertEqual(record["prazo_fim"], "2026-12-19")
-        self.assertEqual(record["period_source"], PERIOD_SOURCE_SIGNATURE)
+        self.assertEqual(record["prazo_inicio"], "")
+        self.assertEqual(record["prazo_fim"], "")
+        self.assertEqual(record["period_source"], PERIOD_SOURCE_RELATIVE)
         self.assertEqual(record["period_class"], PERIOD_CLASS_RELATIVE_SIGNATURE)
         self.assertEqual(record["rule_amount"], "5")
         self.assertEqual(record["rule_unit"], "anos")
@@ -785,7 +790,7 @@ class PTNormalizerTests(unittest.TestCase):
             PLANO DE TRABALHO
             Participe 2: UNIVERSIDADE FEDERAL DE TESTE CNPJ 00.000.000/0001-00.
             OBJETO: cooperacao tecnica para pesquisa aplicada.
-            Periodo de Execucao 1 de janeiro de 2026 a 31 de dezembro de 2026.
+            Vigencia de 1 de janeiro de 2026 a 31 de dezembro de 2026.
             Meta 1 - Implantar rotina de acompanhamento.
             Acao 1 - Realizar reunioes tecnicas.
         """

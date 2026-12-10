@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import calendar
 import json
 import re
 import unicodedata
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
@@ -43,6 +41,11 @@ from app.services.ted_classifier import (
 )
 from app.services.ted_field_policy import apply_ted_field_policy
 from app.services.ted_field_consolidation import consolidate_ted_fields
+from app.services.temporal_date import (
+    DATE_TOKEN, adjudicate_signature, complete_document_date, parse_document_date,
+    signature_dates, signature_observations,
+)
+from app.services.temporal_duration import add_inclusive_duration
 
 
 TED_CANONICAL_MINIMUM_SCORE = 2.0
@@ -145,32 +148,7 @@ DIAGNOSTIC_COLUMNS = [
     "json_path",
 ]
 
-MONTHS = {
-    "janeiro": 1,
-    "jan": 1,
-    "fevereiro": 2,
-    "fev": 2,
-    "marco": 3,
-    "mar": 3,
-    "abril": 4,
-    "abr": 4,
-    "maio": 5,
-    "mai": 5,
-    "junho": 6,
-    "jun": 6,
-    "julho": 7,
-    "jul": 7,
-    "agosto": 8,
-    "ago": 8,
-    "setembro": 9,
-    "set": 9,
-    "outubro": 10,
-    "out": 10,
-    "novembro": 11,
-    "nov": 11,
-    "dezembro": 12,
-    "dez": 12,
-}
+
 
 
 @dataclass
@@ -191,9 +169,10 @@ class ExtractedField:
     def status(self) -> str:
         if self.warning in _MONEY_DIAGNOSTICS:
             return _MONEY_DIAGNOSTICS[self.warning][0]
-        if self.warning in {"ambiguous_unit_candidates", "ambiguous_ted_identity_candidates"}:
+        if self.warning in {"ambiguous_unit_candidates", "ambiguous_ted_identity_candidates",
+                            "assinaturas_ambiguas", "vigencia_limites_conflitantes"}:
             return "conflict"
-        return "extracted" if self.value else "missing"
+        return "extracted" if self.value else "unresolved" if self.warning.startswith("vigencia_") else "missing"
 
 
 @dataclass(frozen=True)
@@ -280,8 +259,11 @@ def _table_rows(table: Any) -> List[List[str]]:
     return normalized
 
 
-def _tables(snapshot: Dict[str, Any]) -> List[List[List[str]]]:
-    return [_table_rows(table) for table in snapshot.get("tables", []) or [] if _table_rows(table)]
+def _indexed_tables(snapshot: Dict[str, Any]) -> Iterable[tuple[int, List[List[str]]]]:
+    for index, table in enumerate(snapshot.get("tables") or [], 1):
+        rows = _table_rows(table)
+        if rows:
+            yield index, rows
 
 
 def _rows_text(rows: Sequence[Sequence[str]]) -> str:
@@ -297,7 +279,7 @@ def _section_from_tables(
 ) -> ExtractedField:
     include_norm = [_norm(term) for term in include]
     exclude_norm = [_norm(term) for term in exclude]
-    for index, rows in enumerate(_tables(snapshot), start=1):
+    for index, rows in _indexed_tables(snapshot):
         text = _rows_text(rows)
         heading = " ".join(rows[0]) if rows else ""
         ntext = _norm(text)
@@ -545,57 +527,6 @@ def _extract_money(snapshot: Dict[str, Any], text: str) -> ExtractedField:
                    warning=warning, candidate_evidences=evidences)
 
 
-def _date_from_month_year(raw: str, *, end_of_month: bool = False) -> str:
-    match = re.search(r"([A-Za-zÀ-ÿ]+)\s*/\s*(20\d{2}|19\d{2})", raw or "", flags=re.IGNORECASE)
-    if not match:
-        return ""
-    month = MONTHS.get(_norm(match.group(1)))
-    if not month:
-        return ""
-    year = int(match.group(2))
-    day = calendar.monthrange(year, month)[1] if end_of_month else 1
-    return f"{year:04d}-{month:02d}-{day:02d}"
-
-
-def _date_from_numeric(raw: str) -> str:
-    match = re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2}|19\d{2})\b", raw or "")
-    if not match:
-        return ""
-    day, month, year = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    if not (1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]):
-        return ""
-    return f"{year:04d}-{month:02d}-{day:02d}"
-
-
-def _extract_signature_dates(text: str) -> List[str]:
-    dates: List[str] = []
-    pattern = re.compile(
-        r"documento\s+assinado\s+eletronicamente\s+por\b.{0,300}?\bem\s+"
-        r"(\d{1,2}/\d{1,2}/(?:20\d{2}|19\d{2}))",
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    for match in pattern.finditer(text or ""):
-        normalized = _date_from_numeric(match.group(1))
-        if normalized and normalized not in dates:
-            dates.append(normalized)
-    return sorted(dates)
-
-
-def _add_inclusive_duration(start_iso: str, amount: int, unit: str) -> str:
-    base = date.fromisoformat(start_iso)
-    if unit == "anos":
-        target_year = base.year + amount
-        target = date(target_year, base.month, min(base.day, calendar.monthrange(target_year, base.month)[1]))
-    elif unit == "meses":
-        month_index = base.month - 1 + amount
-        target_year = base.year + month_index // 12
-        target_month = month_index % 12 + 1
-        target = date(target_year, target_month, min(base.day, calendar.monthrange(target_year, target_month)[1]))
-    else:
-        return ""
-    return (target - timedelta(days=1)).isoformat()
-
-
 def _vigencia_field(value: str, raw: str, source: str, rule_id: str, warning: str = "") -> ExtractedField:
     return ExtractedField(
         value=value,
@@ -610,111 +541,165 @@ def _vigencia_field(value: str, raw: str, source: str, rule_id: str, warning: st
 def _extract_vigencia(snapshot: Dict[str, Any], text: str) -> Dict[str, ExtractedField]:
     field = _section_from_tables(snapshot, ["vigencia"], heading_only=True)
     if not field.value:
-        field = _section_from_text(text, ["vigência", "vigencia"], ["valor do ted", "classificação", "classificacao", "bens remanescentes", "alterações", "alteracoes"])
+        stops = ["valor do ted", "classificação", "bens remanescentes", "alterações", "assinaturas"]
+        field = _section_from_text(text, ["vigência"], stops)
+        if not field.value:
+            # The older form labels the section with a Roman numeral.
+            heading = re.search(r"(?im)^\s*[IVX]+\s*[-–]\s*(?=vig[eê]ncia\s*:)", text)
+            if heading:
+                field = _section_from_text(text[heading.end():], ["vigência"], stops)
     raw = field.raw_value or field.value
     source = field.source if field.source != "missing" else "missing"
     evidence = _clean_spaces(raw)
-    signatures = _extract_signature_dates(text)
-    signature_raw = ";".join(signatures)
+    table_index = ""
+    rows: List[List[str]] = []
+    if source.startswith("snapshot.tables["):
+        table_index = int(source.removeprefix("snapshot.tables[").rstrip("]"))
+        rows = _table_rows(snapshot["tables"][table_index - 1])
+    observations = signature_observations(text)
+    signatures = sorted(signature_dates(observations))
+    normalized = _norm(raw)
+    last_explicit = bool(re.search(r"\bultima assinatura\b", normalized))
+    signature = adjudicate_signature(signatures, last_explicit=last_explicit)
+    signature_evidences = tuple({
+        "raw_value": token, "source": "snapshot.text", "position": position,
+        "rule_id": f"ted.signature.{precision}",
+    } for _, precision, token, position in observations)
+    signature_raw = ";".join(item["raw_value"] for item in signature_evidences)
     result = {
-        "data_assinatura": _vigencia_field(signatures[-1] if signatures else "", signature_raw, "snapshot.text" if signatures else "missing", "ted.signature.latest"),
-        "datas_assinatura": _vigencia_field(signature_raw, signature_raw, "snapshot.text" if signatures else "missing", "ted.signature.all"),
-        "vigencia_inicio": _vigencia_field("", raw, source, "ted.vigencia.inicio"),
-        "vigencia_fim": _vigencia_field("", raw, source, "ted.vigencia.fim"),
-        "vigencia_prazo_quantidade": _vigencia_field("", raw, source, "ted.vigencia.prazo.quantidade"),
-        "vigencia_prazo_unidade": _vigencia_field("", raw, source, "ted.vigencia.prazo.unidade"),
-        "vigencia_regra_inicio": _vigencia_field("", raw, source, "ted.vigencia.regra_inicio"),
-        "vigencia_regra_evidencia": _vigencia_field(evidence, raw, source, "ted.vigencia.evidencia"),
-        "vigencia_inicio_origem": _vigencia_field("", raw, source, "ted.vigencia.inicio_origem"),
-        "vigencia_fim_origem": _vigencia_field("", raw, source, "ted.vigencia.fim_origem"),
-        "vigencia_warning": _vigencia_field("", raw, source, "ted.vigencia.warning"),
+        "data_assinatura": replace(_vigencia_field(
+            signature, signature_raw, "snapshot.text", "ted.signature.last_explicit" if last_explicit else "ted.signature.unique",
+            "assinaturas_ambiguas" if not signature and len(signatures) > 1 else "",
+        ), candidate_evidences=signature_evidences),
+        "datas_assinatura": replace(_vigencia_field(
+            ";".join(signatures), signature_raw, "snapshot.text", "ted.signature.all",
+        ), candidate_evidences=signature_evidences),
     }
+
+    def clause_field(value: str, raw_value: str, key: str, warning: str = "") -> ExtractedField:
+        cells = [(row_index, col_index) for row_index, row in enumerate(rows, 1)
+                 for col_index, cell in enumerate(row, 1)
+                 if raw_value and _norm(raw_value) in _norm(cell)]
+        row_index, col_index = cells[0] if len(cells) == 1 else ("", "")
+        return replace(_vigencia_field(value, raw_value, source, f"ted.vigencia.{key}", warning),
+                       table_index=table_index, row_index=row_index, column_index=col_index)
+
+    for key in ("inicio", "fim", "prazo_quantidade", "prazo_unidade", "regra_inicio",
+                "inicio_origem", "fim_origem", "warning"):
+        result[f"vigencia_{key}"] = clause_field("", raw, key)
+    result["vigencia_regra_evidencia"] = clause_field(evidence, raw, "evidencia")
     if not raw:
         return result
 
-    normalized = _norm(raw)
-    duration_match = re.search(r"\b(\d{1,3})\s*(?:\([^)]+\))?\s*(mes(?:es)?|anos?)\b", normalized)
-    amount = int(duration_match.group(1)) if duration_match else 0
-    unit = "anos" if duration_match and duration_match.group(2).startswith("ano") else "meses" if duration_match else ""
-    if duration_match and amount > 0:
-        result["vigencia_prazo_quantidade"] = _vigencia_field(str(amount), duration_match.group(0), source, "ted.vigencia.prazo.quantidade")
-        result["vigencia_prazo_unidade"] = _vigencia_field(unit, duration_match.group(0), source, "ted.vigencia.prazo.unidade")
+    # The original term excludes possible extensions and execution deadlines.
+    primary = re.split(r"\b(?:podendo|prorrogacao|prazo de execucao)\b", normalized, maxsplit=1)[0]
+    units = r"mes(?:es)?|anos?|dias?"
+    duration = re.search(rf"\b(\d{{1,3}})\s*(?:(?:\([^)]+\)\s*)?({units})\b|\([^)]*\b({units})\))", primary)
+    amount = int(duration[1]) if duration else 0
+    observed_unit = (duration[2] or duration[3]) if duration else ""
+    unit = {"mes": "meses", "ano": "anos", "dia": "dias"}.get(observed_unit, observed_unit)
+    if amount:
+        result["vigencia_prazo_quantidade"] = clause_field(str(amount), duration[0], "prazo.quantidade")
+        result["vigencia_prazo_unidade"] = clause_field(unit, duration[0], "prazo.unidade")
 
-    start_raw = ""
-    end_raw = ""
-    labeled = re.search(r"in[ií]cio\s*:\s*(.*?)\bfim\s*:\s*([^.;\n]+)", raw, flags=re.IGNORECASE | re.DOTALL)
-    if labeled:
-        start_raw = _clean_spaces(labeled.group(1))
-        end_raw = _clean_spaces(labeled.group(2))
-    start_value = _date_from_numeric(start_raw) or _date_from_month_year(start_raw)
-    end_value = _date_from_numeric(end_raw) or _date_from_month_year(end_raw, end_of_month=True)
-    numeric_dates = [_date_from_numeric(token) for token in re.findall(r"\b\d{1,2}/\d{1,2}/(?:20\d{2}|19\d{2})\b", raw)]
-    numeric_dates = [value for value in numeric_dates if value]
-    if not start_value and not end_value and len(numeric_dates) >= 2:
-        start_value, end_value = numeric_dates[0], numeric_dates[1]
+    label_separator = r"\s*(?::\s*(?:\|\s*)?|\|\s*)"
+    declared = {
+        "inicio": re.findall(rf"\bin[ií]cio{label_separator}({DATE_TOKEN})", raw, re.I),
+        "fim": re.findall(rf"\b(?:fim|t[eé]rmino){label_separator}({DATE_TOKEN})", raw, re.I),
+    }
+    if not any(declared.values()):
+        interval = re.search(rf"\b(?:vig[eê]ncia\s+de|vigorar[aá]\s+de|entre)\s+({DATE_TOKEN})\s+(?:a|at[eé]|e)\s+({DATE_TOKEN})", raw, re.I)
+        until = re.search(rf"\bvig[eê]ncia\s+at[eé]\s+({DATE_TOKEN})", raw, re.I)
+        if interval:
+            declared = {"inicio": [interval[1]], "fim": [interval[2]]}
+        elif until:
+            declared["fim"] = [until[1]]
 
-    anchor = "indeterminada"
+    count_from = r"\b(?:a partir|a contar|contad[oa]s?)\s+d[ae]\s+(?:data\s+d[ae]\s+)?(?:sua\s+)?"
+    related = r"(?!\s+d[eo]\s+(?:termo\s+)?(?:aditivo|ted anterior|instrumento anterior|portaria))"
+    signature_anchor = bool(re.search(count_from + r"(?:ultima\s+)?assinatura\b" + related, normalized))
+    publication_anchor = bool(re.search(count_from + r"publicacao\b" + related, normalized))
+    ambiguous_anchor = (signature_anchor and publication_anchor) or bool(re.search(
+        r"\bassinatura\s+ou\s+(?:d[ae]\s+)?publicacao\b", normalized,
+    ))
+    explicit_start = {complete_document_date(token) for token in declared["inicio"]}
     base_date = ""
-    signature_anchor = bool("assinatura" in normalized and re.search(r"(?:inicio|a partir|a contar|contad[oa]s?)\b.{0,100}\bassinatura", normalized))
-    publication_anchor = bool(re.search(r"(?:inicio|a partir|a contar|contad[oa]s?)\b.{0,100}\bpublicacao", normalized))
-    ambiguous_anchor = signature_anchor and publication_anchor
-    if ambiguous_anchor:
-        anchor = "indeterminada"
-    elif signature_anchor:
-        anchor = "assinatura"
-        base_date = signatures[-1] if signatures else ""
-    elif publication_anchor:
+    anchor = "indeterminada"
+    relative_date = None
+    if not ambiguous_anchor and signature_anchor:
+        anchor, base_date = "assinatura", signature
+    elif not ambiguous_anchor and publication_anchor:
         anchor = "publicacao"
-        publication = re.search(
-            r"publica(?:cao|do|da)\b.{0,80}?\b(?:ocorrida\s+)?em\s+(\d{1,2}/\d{1,2}/(?:20\d{2}|19\d{2}))",
-            normalized,
-        )
-        base_date = _date_from_numeric(publication.group(1)) if publication else ""
-    else:
-        relative_date = re.search(
-            r"(?:a partir|a contar|contad[oa]s?)\s+(?:de\s+)?(\d{1,2}/\d{1,2}/(?:20\d{2}|19\d{2}))",
-            normalized,
-        )
-        if start_value or relative_date:
+        publication = re.search(rf"\bpublica[cç][aã]o\s*,?\s*(?:ocorrida\s+)?em\s+({DATE_TOKEN})", raw, re.I)
+        base_date = complete_document_date(publication[1]) if publication else ""
+    elif not ambiguous_anchor:
+        relative_date = re.search(rf"\b(?:a partir|a contar|contad[oa]s?)\s+de\s+({DATE_TOKEN})", raw, re.I)
+        if relative_date or declared["inicio"]:
             anchor = "data_explicita"
-            base_date = _date_from_numeric(relative_date.group(1)) if relative_date else start_value
-    result["vigencia_regra_inicio"] = _vigencia_field(anchor, raw, source, "ted.vigencia.regra_inicio")
+            base_date = complete_document_date(relative_date[1]) if relative_date else (
+                next(iter(explicit_start)) if len(explicit_start) == 1 else ""
+            )
+    result["vigencia_regra_inicio"] = clause_field(anchor, raw, "regra_inicio")
 
-    calculated_end = _add_inclusive_duration(base_date, amount, unit) if base_date and amount > 0 and unit else ""
-    warnings: List[str] = []
+    maximum = bool(re.search(r"\b(?:limitad[oa]s? a|por ate|de ate)\s+(?:ate\s+)?\d+\s", primary))
+    calculated_end = "" if maximum else add_inclusive_duration(base_date, amount, unit)
+    warnings: List[str] = ["vigencia_prazo_maximo"] if maximum else []
     if ambiguous_anchor:
         warnings.append("vigencia_data_base_ambigua")
-    elif duration_match and amount <= 0:
+    elif duration and not amount:
         warnings.append("vigencia_prazo_invalido")
-    elif anchor == "assinatura" and not base_date:
-        warnings.append("vigencia_dependente_assinatura_sem_data")
-    elif anchor == "publicacao" and not base_date:
-        warnings.append("vigencia_dependente_publicacao_sem_data")
-    elif anchor == "indeterminada" and amount > 0:
+    elif anchor in {"assinatura", "publicacao"} and not base_date:
+        warnings.append(f"vigencia_dependente_{anchor}_sem_data")
+    elif amount and not base_date and not declared["inicio"]:
         warnings.append("vigencia_prazo_sem_data_base")
-    elif not duration_match and anchor != "indeterminada" and not end_value:
+    elif not duration and base_date and not declared["fim"]:
         warnings.append("vigencia_regra_sem_prazo")
 
-    if start_value:
-        result["vigencia_inicio"] = _vigencia_field(start_value, start_raw or raw, source, "ted.vigencia.inicio.explicit")
-        result["vigencia_inicio_origem"] = _vigencia_field("explicita", start_raw or raw, source, "ted.vigencia.inicio_origem")
-        if base_date and start_value != base_date:
-            warnings.append(f"vigencia_inicio_divergente:explicita={start_value},calculada={base_date}")
-    elif base_date:
-        result["vigencia_inicio"] = _vigencia_field(base_date, raw, source, "ted.vigencia.inicio.calculated")
-        result["vigencia_inicio_origem"] = _vigencia_field("calculada", raw, source, "ted.vigencia.inicio_origem")
+    for endpoint, calculated in (("inicio", base_date), ("fim", calculated_end)):
+        tokens = declared[endpoint]
+        parsed = {parse_document_date(token) for token in tokens}
+        field_name = f"vigencia_{endpoint}"
+        if tokens:
+            raw_value = " | ".join(dict.fromkeys(tokens))
+            if len(parsed) != 1:
+                warnings.append(f"vigencia_{endpoint}_conflitante")
+                result[field_name] = clause_field("", raw_value, f"{endpoint}.explicit", "vigencia_limites_conflitantes")
+                continue
+            value, precision = next(iter(parsed))
+            warning = ""
+            if precision != "dia":
+                warning = f"vigencia_{endpoint}_precisao_{precision}"
+                warnings.append(warning)
+            if value and calculated and not calculated.startswith(value):
+                warnings.append(f"vigencia_{endpoint}_divergente:explicita={value},calculada={calculated}")
+            declared_field = clause_field(value if precision == "dia" else "", raw_value,
+                                          f"{endpoint}.explicit.{precision}", warning)
+            if calculated and (endpoint == "fim" or anchor in {"assinatura", "publicacao"} or relative_date):
+                basis = f"{raw} | marco: {base_date} | resultado: {calculated}"
+                calculated_field = clause_field(calculated, basis, f"{endpoint}.calculated")
+                declared_field = replace(declared_field, candidate_evidences=(vars(declared_field), vars(calculated_field)))
+            result[field_name] = declared_field
+            if precision == "dia":
+                result[f"{field_name}_origem"] = clause_field("explicita", raw_value, f"{endpoint}_origem")
+        elif calculated:
+            basis = f"{raw} | marco: {base_date}"
+            result[field_name] = clause_field(calculated, basis, f"{endpoint}.calculated")
+            if anchor == "assinatura":
+                result[field_name] = replace(result[field_name], candidate_evidences=(
+                    vars(result[field_name]),
+                    *(item for item, observation in zip(signature_evidences, observations) if observation[0] == base_date),
+                ))
+            result[f"{field_name}_origem"] = clause_field("calculada", basis, f"{endpoint}_origem")
 
-    if end_value:
-        result["vigencia_fim"] = _vigencia_field(end_value, end_raw or raw, source, "ted.vigencia.fim.explicit")
-        result["vigencia_fim_origem"] = _vigencia_field("explicita", end_raw or raw, source, "ted.vigencia.fim_origem")
-        if calculated_end and end_value != calculated_end:
-            warnings.append(f"vigencia_fim_divergente:explicita={end_value},calculada={calculated_end}")
-    elif calculated_end:
-        result["vigencia_fim"] = _vigencia_field(calculated_end, raw, source, "ted.vigencia.fim.calculated")
-        result["vigencia_fim_origem"] = _vigencia_field("calculada", raw, source, "ted.vigencia.fim_origem")
-
+    start_value, end_value = result["vigencia_inicio"].value, result["vigencia_fim"].value
+    if start_value and end_value and end_value < start_value:
+        warnings.append("vigencia_fim_anterior_ao_inicio")
+        for endpoint in ("inicio", "fim"):
+            name = f"vigencia_{endpoint}"
+            result[name] = replace(result[name], value="", warning="vigencia_limites_conflitantes")
+            result[f"{name}_origem"] = replace(result[f"{name}_origem"], value="")
     warning = ";".join(warnings)
-    result["vigencia_warning"] = _vigencia_field(warning, raw, source, "ted.vigencia.warning", warning)
+    result["vigencia_warning"] = clause_field(warning, raw, "warning", warning)
     return result
 
 
@@ -734,7 +719,7 @@ _TED_IDENTITY_LABEL = re.compile(
 
 
 def _ted_number_in_tables(snapshot: Dict[str, Any]) -> Iterable[tuple[str, ExtractedField]]:
-    for table_index, rows in enumerate(_tables(snapshot), start=1):
+    for table_index, rows in _indexed_tables(snapshot):
         ted_heading = len(rows) > 0 and any(re.fullmatch(_TED_HEADING, _norm(cell)) for cell in rows[0])
         for row_index, row in enumerate(rows, start=1):
             labels = [_TED_IDENTITY_LABEL.fullmatch(_norm(cell)) for cell in row]
@@ -915,7 +900,7 @@ def _candidate_from_cell(
 
 def _collect_unit_candidates(snapshot: Dict[str, Any], text: str) -> Dict[str, List[UnitCandidate]]:
     candidates: Dict[str, List[UnitCandidate]] = {name: [] for name in UNIT_ALIASES}
-    for table_index, rows in enumerate(_tables(snapshot), start=1):
+    for table_index, rows in _indexed_tables(snapshot):
         table_text = _norm(_rows_text(rows))
         known_specific_alias = any(
             _norm(alias.text) in table_text
@@ -1123,11 +1108,34 @@ def _extract_prestacao(snapshot: Dict[str, Any], text: str) -> ExtractedField:
     )
 
 
+_TED_FINANCIAL_SECTIONS = frozenset({"plano_aplicacao", "cronograma_desembolso"})
+
+
+def _capital_operating_schedule(snapshot: Dict[str, Any]) -> ExtractedField:
+    for index, rows in _indexed_tables(snapshot):
+        if len(rows) < 3 or tuple(map(_norm, rows[0])) != (
+            "periodo", "valor capital (r$)", "valor custeio (r$)", "total desembolso (r$)",
+        ) or tuple(map(_norm, rows[1])) != ("nd", "valor (nd)", "nd", "valor (nd)", "total (r$)"):
+            continue
+        if not any(len(row) == 7 and row[0] and parse_document_date(row[0])[0] and parse_brl_money(row[-1])
+                   for row in rows[2:]):
+            continue
+        # The snapshot contains both header rows but no span metadata. Keep the
+        # observed cell order, including empty cells, without expanding either header.
+        serialized_rows = [" | ".join(row) for row in rows]
+        return ExtractedField(
+            value=" || ".join(serialized_rows), raw_value="\n".join(serialized_rows),
+            source=f"snapshot.tables[{index}]", rule_id="ted.cronograma_desembolso.capital_custeio",
+            matched_key=rows[0][-1], table_index=index,
+        )
+    return ExtractedField()
+
+
 def _extract_table_like(snapshot: Dict[str, Any], text: str, *, kind: str) -> ExtractedField:
     if kind == "plano_aplicacao":
         table = _section_from_tables(snapshot, ["plano", "aplic"], heading_only=True)
         if not table.value:
-            for index, rows in enumerate(_tables(snapshot), start=1):
+            for index, rows in _indexed_tables(snapshot):
                 heading = _norm(" ".join(rows[0]) if rows else "")
                 if "natureza da despesa" in heading and "valor previsto" in heading:
                     raw = _rows_text(rows)
@@ -1138,7 +1146,7 @@ def _extract_table_like(snapshot: Dict[str, Any], text: str, *, kind: str) -> Ex
     elif kind == "cronograma_desembolso":
         table = _section_from_tables(snapshot, ["cronograma", "desembolso"], heading_only=True)
         if not table.value:
-            for index, rows in enumerate(_tables(snapshot), start=1):
+            for index, rows in _indexed_tables(snapshot):
                 heading = _norm(" ".join(rows[0]) if rows else "")
                 if "data" in heading and "natureza da despesa" in heading and "valor" in heading:
                     raw = _rows_text(rows)
@@ -1152,8 +1160,14 @@ def _extract_table_like(snapshot: Dict[str, Any], text: str, *, kind: str) -> Ex
         stops = ["justificativa", "cronograma de desembolso", "plano de aplicação", "plano de aplicacao"]
     if table.value:
         table.rule_id = f"ted.{kind}.table"
+        if kind in _TED_FINANCIAL_SECTIONS:
+            table.table_index = int(table.source.removeprefix("snapshot.tables[").rstrip("]"))
         return table
     field = _section_from_text(text, headings, stops)
+    if kind == "cronograma_desembolso" and not field.value:
+        schedule = _capital_operating_schedule(snapshot)
+        if schedule.value:
+            return schedule
     field.rule_id = f"ted.{kind}.text"
     return field
 
@@ -1234,7 +1248,7 @@ def build_normalized_record(payload: Dict[str, Any], json_path: Path | str) -> t
         notes.append(f"missing={','.join(missing)}")
     if fields["vigencia_warning"].value:
         notes.append(fields["vigencia_warning"].value)
-    if not _tables(snapshot):
+    if not any(_indexed_tables(snapshot)):
         notes.append("snapshot_sem_tabelas")
     if _norm(text).startswith("1 identificacgao ata de reuniao") or "ata de reuniao" in _norm(text[:500]):
         notes.append("possivel_ata_ou_documento_relacionado")
@@ -1339,8 +1353,12 @@ def _ted_field_state(diagnostic: Dict[str, Any]) -> FieldState:
     warning = _clean_spaces(diagnostic.get("warning", ""))
     if warning in _MONEY_DIAGNOSTICS:
         return _MONEY_DIAGNOSTICS[warning][1]
-    if warning in {"ambiguous_unit_candidates", "ambiguous_ted_identity_candidates"}:
+    if diagnostic.get("status") == "conflict":
         return FieldState.CONFLICT
+    if diagnostic.get("status") == "unresolved" or (
+        diagnostic.get("candidate_evidences") and diagnostic.get("field_name") in {"data_assinatura", "datas_assinatura"}
+    ):
+        return FieldState.UNRESOLVED
     return FieldState.NOT_EVALUATED
 
 
@@ -1366,20 +1384,27 @@ def build_ted_field_result(
             column_index = _diagnostic_index(item.get("column_index"))
             has_structural_location = any(value is not None for value in (table_index, row_index, column_index))
             location = None
-            if has_structural_location or (field_name in (*_TED_IDENTITY_FIELDS, "valor_global") and source_path):
+            if has_structural_location or (source_path and (
+                field_name in (*_TED_IDENTITY_FIELDS, "valor_global", "data_assinatura", "datas_assinatura")
+                or field_name.startswith("vigencia_")
+            )):
                 location = EvidenceLocation(
                     source_path=str(source_path) if source_path else None,
+                    position=_diagnostic_index(item.get("position")),
                     table_index=table_index,
                     row_index=row_index,
                     column_index=column_index,
                 )
+            raw_evidence = item.get("raw_value", "")
+            if table_index is None or field_name not in _TED_FINANCIAL_SECTIONS:
+                raw_evidence = _clean_spaces(raw_evidence)
             evidence_items.append(FieldEvidence(
                 field_name=field_name,
                 source_kind=source_kind,
                 source_document=identity if source_kind is SourceKind.DOCUMENT else None,
                 rule_id=_clean_spaces(item.get("rule_id", "")) or None,
                 location=location,
-                raw_evidence=_clean_spaces(item.get("raw_value", "")) or None,
+                raw_evidence=raw_evidence or None,
             ))
     return FieldResult(
         field_name=field_name,

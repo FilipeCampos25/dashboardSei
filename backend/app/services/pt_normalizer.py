@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import calendar
 import json
 import re
 import shutil
 import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -40,6 +38,10 @@ from app.services.normalization_contract import (
     make_missing_field,
 )
 from app.services.semantic_states import CanonicalState, ClassificationState, PublicationState, SemanticState
+from app.services.temporal_date import (
+    DATE_TOKEN, adjudicate_signature, complete_document_date, parse_document_date,
+    signature_dates as observed_signature_dates, signature_field_result, signature_observations,
+)
 from app.services.temporal_duration import add_inclusive_duration
 
 ATTRIBUICOES_COLUMN = "atribuições_raw"
@@ -67,33 +69,6 @@ CLASSIFICATION_REASON_MINUTA_DOCUMENTACAO = "pt_minuta_documentacao"
 PT_CANONICAL_MINIMUM_SCORE = 0.0
 PT_CANONICAL_MINIMUM_MARGIN = 1.0
 
-MONTHS = {
-    "jan": 1,
-    "janeiro": 1,
-    "fev": 2,
-    "fevereiro": 2,
-    "mar": 3,
-    "marco": 3,
-    "abr": 4,
-    "abril": 4,
-    "mai": 5,
-    "maio": 5,
-    "jun": 6,
-    "junho": 6,
-    "jul": 7,
-    "julho": 7,
-    "ago": 8,
-    "agosto": 8,
-    "set": 9,
-    "setembro": 9,
-    "out": 10,
-    "outubro": 10,
-    "nov": 11,
-    "novembro": 11,
-    "dez": 12,
-    "dezembro": 12,
-}
-
 NUMBER_WORDS = {
     "um": 1,
     "uma": 1,
@@ -110,24 +85,6 @@ NUMBER_WORDS = {
     "sessenta": 60,
 }
 
-OCR_DIGIT_MAP = {
-    "o": "0",
-    "q": "0",
-    "d": "0",
-    "i": "1",
-    "l": "1",
-    "|": "1",
-    "!": "1",
-    "z": "2",
-    "ł": "2",
-    "£": "2",
-    "€": "2",
-    "s": "5",
-    "$": "5",
-    "b": "6",
-    "g": "9",
-}
-
 INVALID_MARKERS = (
     "inserir previsao",
     "na data de assinatura",
@@ -142,14 +99,6 @@ INVALID_MARKERS = (
 WEAK_PERIOD_MARKERS = (
     "o presente plano de trabalho tem por",
     "o presente plano de trabalho vigorara",
-)
-
-DATE_TOKEN = (
-    r"(?:\d{1,2}\s*(?:o|º|°)?\s+de\s+[a-zc]+\s+de\s+\d{4}"
-    r"|\d{1,2}\s*[\/.-]\s*\d{1,2}\s*[\/.-]\s*\d{4}"
-    r"|\d{1,2}\s*[\/.-]\s*\d{4}"
-    r"|(?:jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)[a-zc]*\s*[\/ ]?\s*\d{2,4}"
-    r"|(?:jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)[a-zc]*\d{4})"
 )
 
 TOP_STOP = (
@@ -309,121 +258,8 @@ def _has_content(value: str, min_alpha: int = 8) -> bool:
     return not _is_placeholder(cleaned) and len(re.findall(r"[A-Za-zÀ-ÿ]", cleaned)) >= min_alpha
 
 
-def _norm_month(month_raw: str) -> str:
-    return _normalize_text(month_raw).replace(".", "")
-
-
-def _last_day(year: int, month: int) -> int:
-    return calendar.monthrange(year, month)[1]
-
-
-def _coerce_year(year_raw: str) -> int:
-    year = int(_coerce_numeric_token(year_raw, max_len=4) or year_raw)
-    return 2000 + year if year < 100 else year
-
-
-def _coerce_numeric_token(value: str, *, max_len: Optional[int] = None) -> str:
-    raw = _clean_spaces(value)
-    if not raw:
-        return ""
-    normalized = _normalize_text(raw).replace(" ", "")
-    chars: List[str] = []
-    for char in normalized:
-        if char.isdigit():
-            chars.append(char)
-            continue
-        mapped = OCR_DIGIT_MAP.get(char)
-        if mapped is not None:
-            chars.append(mapped)
-    token = "".join(chars)
-    if max_len is not None and len(token) > max_len:
-        token = token[:max_len]
-    return token
-
-
-def _normalize_date_token(token: str, end_of_month: bool = False) -> str:
-    normalized = _normalize_text(token)
-    if not normalized:
-        return ""
-
-    patterns = (
-        (
-            r"([0-9a-zł£€|!$]{1,3})\s*[\/.-]\s*([0-9a-zł£€|!$]{1,3})\s*[\/.-]\s*([0-9a-zł£€|!$]{2,4})",
-            lambda match: datetime(
-                _coerce_year(match.group(3)),
-                int(_coerce_numeric_token(match.group(2), max_len=2) or "0"),
-                int(_coerce_numeric_token(match.group(1), max_len=2) or "0"),
-            ).date().isoformat(),
-        ),
-        (
-            r"([0-9a-zł£€|!$]{1,3})\s*[\/.-]\s*([0-9a-zł£€|!$]{2,4})",
-            lambda match: datetime(
-                _coerce_year(match.group(2)),
-                int(_coerce_numeric_token(match.group(1), max_len=2) or "0"),
-                _last_day(_coerce_year(match.group(2)), int(_coerce_numeric_token(match.group(1), max_len=2) or "0")) if end_of_month else 1,
-            ).date().isoformat(),
-        ),
-        (
-            r"([a-zc]+)\s*[\/ ]\s*(\d{2,4})",
-            lambda match: datetime(
-                _coerce_year(match.group(2)),
-                MONTHS.get(_norm_month(match.group(1)), 0),
-                _last_day(_coerce_year(match.group(2)), MONTHS.get(_norm_month(match.group(1)), 0)) if end_of_month else 1,
-            ).date().isoformat(),
-        ),
-        (
-            r"([a-zc]+)(\d{4})",
-            lambda match: datetime(
-                int(match.group(2)),
-                MONTHS.get(_norm_month(match.group(1)), 0),
-                _last_day(int(match.group(2)), MONTHS.get(_norm_month(match.group(1)), 0)) if end_of_month else 1,
-            ).date().isoformat(),
-        ),
-        (
-            r"([0-9a-zł£€|!$]{1,3})\s+de\s+([a-zc]+)\s+de\s+([0-9a-zł£€|!$]{2,4})",
-            lambda match: datetime(
-                _coerce_year(match.group(3)),
-                MONTHS.get(_norm_month(match.group(2)), 0),
-                int(_coerce_numeric_token(match.group(1), max_len=2) or "0"),
-            ).date().isoformat(),
-        ),
-    )
-    for pattern, handler in patterns:
-        match = re.fullmatch(pattern, normalized)
-        if not match:
-            continue
-        try:
-            return handler(match)
-        except Exception:
-            return ""
-    return ""
-
-
-def _signature_dates(text: str) -> List[str]:
-    normalized = _normalize_text(text or "")
-    tail = normalized[-3500:]
-    dates: List[str] = []
-    for pattern in (
-        r"assinad[oa].{0,180}?\bem\s+(\d{1,2}/\d{1,2}/\d{4})",
-        r"brasilia,\s*(\d{1,2}\s+de\s+[a-zc]+\s+de\s+\d{4})",
-        r"brasilia,\s*(\d{1,2}/\d{1,2}/\d{4})",
-        r"brasilia,\s*([0-9a-zł£€|!$]{1,3}\s+de\s+[a-zc]+\s+de\s+[0-9a-zł£€|!$]{2,4})",
-        r"assinad[oa].{0,180}?\bem\s+([0-9a-zł£€|!$]{1,3}/[0-9a-zł£€|!$]{1,3}/[0-9a-zł£€|!$]{2,4})",
-    ):
-        for match in re.finditer(pattern, tail, flags=re.IGNORECASE | re.DOTALL):
-            iso = _normalize_date_token(match.group(1), end_of_month=False)
-            if iso and iso not in dates:
-                dates.append(iso)
-    return dates
-
-
 def _signature_dates_value(dates: List[str]) -> str:
     return " | ".join(_clean_spaces(date_value) for date_value in dates if _clean_spaces(date_value))
-
-
-def _signature_date_value(dates: List[str]) -> str:
-    """Adjudicate the effective signature using the established latest-date rule."""
-    return max(dates) if dates else ""
 
 
 def _looks_like_relative_signature_reference(value: str) -> bool:
@@ -440,6 +276,8 @@ def _looks_like_relative_signature_reference(value: str) -> bool:
 
 def _anchor_from_text(value: str) -> str:
     normalized = _normalize_text(value)
+    if re.search(r"\b(?:assinatura|publicacao)\s+d[eo]\s+(?:termo\s+)?(?:aditivo|instrumento anterior|acordo anterior)\b", normalized):
+        return ""
     if re.search(r"\b(publicacao|publicado|diario oficial|dou)\b", normalized):
         return "publicacao"
     if re.search(r"\b(aprovacao|aprovado|aprovada)\b", normalized):
@@ -474,7 +312,7 @@ def _base_date_from_context(anchor: str, context: Dict[str, Any]) -> str:
     for key in keys_by_anchor.get(anchor, ()):
         value = _clean_spaces(str(context.get(key, "") or ""))
         if value:
-            return value
+            return complete_document_date(value)
     return ""
 
 
@@ -489,14 +327,14 @@ def _normalize_rule_unit(unit: str) -> str:
         return "anos"
     if "mes" in normalized:
         return "meses"
-    return normalized
+    return "dias" if normalized in {"dia", "dias"} else normalized
 
 
 def _duration_match(value: str) -> Optional[re.Match[str]]:
     normalized = _normalize_text(value)
     return re.search(
         r"\b(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|sessenta)"
-        r"(?:\s*\([^)]+\))?\s+(mes(?:es)?|anos?)\b",
+        r"(?:\s*\([^)]+\))?\s+(mes(?:es)?|anos?|dias?)\b",
         normalized,
         flags=re.IGNORECASE,
     )
@@ -526,8 +364,9 @@ def normalize_pt_period(raw_inicio: str, raw_fim: str, context: Dict[str, Any]) 
     start_raw = _clean_spaces(str(raw_inicio or ""))
     end_raw = _clean_spaces(str(raw_fim or ""))
     context = context or {}
-    start_iso = _clean_spaces(str(context.get("inicio_data", "") or "")) or _normalize_date_token(start_raw, end_of_month=False)
-    end_iso = _clean_spaces(str(context.get("termino_data", "") or "")) or _normalize_date_token(end_raw, end_of_month=True)
+    start_iso = complete_document_date(start_raw or str(context.get("inicio_data", "") or ""))
+    end_iso = complete_document_date(end_raw or str(context.get("termino_data", "") or ""))
+    precisions = [parse_document_date(token)[1] for token in (start_raw, end_raw) if token]
     raw_blob = _clean_spaces(" ".join(part for part in (start_raw, end_raw) if part))
     raw_blob_normalized = _normalize_text(raw_blob)
     if raw_blob_normalized and any(marker in raw_blob_normalized for marker in INVALID_MARKERS):
@@ -537,6 +376,26 @@ def normalize_pt_period(raw_inicio: str, raw_fim: str, context: Dict[str, Any]) 
             period_source=PERIOD_SOURCE_NOISE,
             period_warning="periodo_bruto_contaminado_ou_narrativo",
             period_class=PERIOD_CLASS_CONTAMINATED_TEXT,
+        )
+    if start_iso and end_iso and end_iso < start_iso:
+        return NormalizedPeriod(
+            prazo_inicio_raw=start_raw or start_iso,
+            prazo_fim_raw=end_raw or end_iso,
+            period_source=PERIOD_SOURCE_NOISE,
+            period_warning="vigencia_fim_anterior_ao_inicio",
+            period_class=PERIOD_CLASS_EXPLICIT_DATE,
+        )
+    if any(precision in {"mes", "ano"} for precision in precisions) or (
+        (start_iso or end_iso) and not (start_iso and end_iso)
+    ):
+        return NormalizedPeriod(
+            prazo_inicio_raw=start_raw,
+            prazo_inicio=start_iso,
+            prazo_fim_raw=end_raw,
+            prazo_fim=end_iso,
+            period_source=PERIOD_SOURCE_DIRECT,
+            period_warning="periodo_explicito_parcial",
+            period_class=PERIOD_CLASS_EXPLICIT_DATE,
         )
     anchor = _anchor_from_text(raw_blob)
     duration = _duration_match(raw_blob)
@@ -630,42 +489,55 @@ def _extract_period_from_snapshot(
     snapshot: Dict[str, Any],
     prazos: Dict[str, Any],
     adjudicated_signature: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     text = _prepare_text(str(snapshot.get("text", "") or ""))
     normalized = _normalize_text(text)
     empty = _empty_period().to_record()
-    if not normalized:
-        return empty
-
     inline_label_pattern = (
         r"\binicio(?:\s*\(\s*mes\s*/\s*ano\s*\))?\s*(?::|-)?\s*"
         rf"({DATE_TOKEN})\s+"
-        r"termino(?:\s*\(\s*mes\s*/\s*ano\s*\))?\s*(?::|-)?\s*"
+        r"(?:termino|fim)(?:\s*\(\s*mes\s*/\s*ano\s*\))?\s*(?::|-)?\s*"
         rf"({DATE_TOKEN})"
     )
-    for pattern in (
-        rf"(?:periodo\s+de\s+execucao|previsao\s+de\s+inicio\s+e\s+termino)[^a-z0-9]+({DATE_TOKEN})\s+(?:a|ate|até|-)\s+({DATE_TOKEN})",
-        rf"vigencia\s+de\s+({DATE_TOKEN})\s+(?:a|ate|-)\s+({DATE_TOKEN})",
-        inline_label_pattern,
+    for role, pattern in (
+        ("vigencia", rf"vigencia\s+de\s+({DATE_TOKEN})\s+(?:a|ate|-)\s+({DATE_TOKEN})"),
+        ("execucao", rf"periodo\s+de\s+execucao[^a-z0-9]+({DATE_TOKEN})\s+(?:a|ate|-)\s+({DATE_TOKEN})"),
+        ("vigencia", rf"previsao\s+de\s+inicio\s+e\s+termino[^a-z0-9]+({DATE_TOKEN})\s+(?:a|ate|-)\s+({DATE_TOKEN})"),
+        ("vigencia", inline_label_pattern),
     ):
         match = re.search(pattern, normalized, flags=re.IGNORECASE)
-        if not match:
-            continue
-        start_raw = _clean_spaces(match.group(1))
-        end_raw = _clean_spaces(match.group(2))
-        period = normalize_pt_period(start_raw, end_raw, {})
-        if period.prazo_inicio and period.prazo_fim:
-            return period.to_record()
+        if match:
+            return {**normalize_pt_period(*match.groups(), {}).to_record(), "role": role}
+
+    for table_index, table in enumerate(snapshot.get("tables") or [], 1):
+        rows = table.get("rows", []) if isinstance(table, dict) else table
+        endpoints = {}
+        for row_index, row in enumerate(rows, 1):
+            if len(row) != 2:
+                continue
+            label = _normalize_text(row[0]).rstrip(":")
+            raw_value = _clean_spaces(row[1])
+            match = re.fullmatch(r"(inicio|termino|fim)(?: da vigencia| \(mes/ano\))?", label)
+            if match and re.fullmatch(DATE_TOKEN, raw_value, re.I):
+                key = "inicio" if match[1] == "inicio" else "fim"
+                endpoints.setdefault(key, []).append((raw_value, row_index))
+        if all(len(endpoints.get(key, ())) == 1 for key in ("inicio", "fim")):
+            (start, start_row), (end, end_row) = endpoints["inicio"][0], endpoints["fim"][0]
+            return {
+                **normalize_pt_period(start, end, {}).to_record(),
+                "table_index": table_index, "start_row": start_row, "end_row": end_row,
+            }
 
     signature_iso = _clean_spaces(adjudicated_signature)
     duration = re.search(
-        r"prazo\s+de\s+(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|sessenta)"
+        r"(?:(?:prazo de )?vigencia(?: deste plano)?(?: sera)?|vigorara pelo prazo)\s+de\s+"
+        r"(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|sessenta)"
         r"(?:\s*\([^)]+\))?\s+(mes(?:es)?|anos?)"
         r".{0,120}?(?:a\s+partir\s+da\s+data\s+de\s+sua\s+assinatura|a\s+partir\s+da\s+assinatura|apos\s+a\s+assinatura)",
         normalized,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    if duration and signature_iso:
+    if duration:
         candidate_start = _clean_spaces(str(prazos.get("inicio_raw", "") or ""))
         candidate_end = _clean_spaces(str(prazos.get("termino_raw", "") or ""))
         if _looks_like_relative_signature_reference(f"{candidate_start} {candidate_end}"):
@@ -679,25 +551,26 @@ def _extract_period_from_snapshot(
             observed_end,
             {"signature_date": signature_iso},
         )
-        if period.prazo_inicio and period.prazo_fim:
-            return period.to_record()
+        return period.to_record()
 
-    if signature_iso:
+    if signature_iso or _looks_like_relative_signature_reference(normalized):
         start_iso = ""
         end_iso = ""
         if re.search(r"imediatamente\s+apos\s+a\s+assinatura|a\s+partir\s+da\s+assinatura", normalized):
             start_iso = signature_iso
         relative = re.search(
-            r"(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|sessenta)\s+(mes(?:es)?|anos?)\s+apos\s+a\s+assinatura",
+            r"(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|sessenta)\s+(mes(?:es)?|anos?|dias?)\s+apos\s+a\s+assinatura",
             normalized,
             flags=re.IGNORECASE,
         )
         if relative:
             raw_amount, unit = relative.groups()
             amount = int(raw_amount) if raw_amount.isdigit() else NUMBER_WORDS.get(raw_amount.replace(" ", "_"), 0)
-            if amount > 0:
+            if amount > 0 and signature_iso:
                 end_iso = _add_rule_duration(signature_iso, amount, unit)
-        if start_iso and end_iso and end_iso >= start_iso:
+        if (start_iso and end_iso and end_iso >= start_iso) or (
+            relative and re.search(r"\binicio\b.{0,40}(?:apos|a partir).*?assinatura", normalized)
+        ):
             candidate_start = _clean_spaces(str(prazos.get("inicio_raw", "") or ""))
             candidate_end = _clean_spaces(str(prazos.get("termino_raw", "") or ""))
             if _looks_like_relative_signature_reference(f"{candidate_start} {candidate_end}"):
@@ -711,8 +584,7 @@ def _extract_period_from_snapshot(
                 observed_end,
                 {"signature_date": signature_iso},
             )
-            if period.prazo_inicio and period.prazo_fim:
-                return period.to_record()
+            return period.to_record()
 
     start_raw = _clean_spaces(str(prazos.get("inicio_raw", "") or ""))
     end_raw = _clean_spaces(str(prazos.get("termino_raw", "") or ""))
@@ -736,7 +608,7 @@ def _extract_period_from_snapshot(
         if _looks_like_relative_signature_reference(raw_blob):
             return normalize_pt_period(start_raw, end_raw, context).to_record()
 
-    if re.search(r"(a partir da assinatura|apos a assinatura|imediatamente apos a assinatura)", normalized, flags=re.IGNORECASE):
+    if re.search(r"\binicio\b.{0,40}(a partir da assinatura|apos a assinatura)", normalized):
         return normalize_pt_period("a partir da assinatura", "", context).to_record()
 
     return empty
@@ -874,30 +746,48 @@ def _is_execution_footer_row(cells: List[str]) -> bool:
 
 def _execution_column_indexes(header_row: Any) -> Dict[str, int]:
     indexes: Dict[str, int] = {}
+    ambiguous = set()
     for index, raw_cell in enumerate(header_row if isinstance(header_row, (list, tuple)) else [header_row]):
         cell = _normalize_text(str(raw_cell or ""))
         if not cell:
             continue
-        if "meta" not in indexes and any(_has_normalized_word(cell, word) for word in ("meta", "metas")):
-            indexes["meta"] = index
-        elif "acao" not in indexes and any(
+        if any(_has_normalized_word(cell, word) for word in ("meta", "metas")):
+            field = "meta"
+        elif any(
             _has_normalized_word(cell, word) for word in ("acao", "acoes", "atividade", "etapa")
         ):
-            indexes["acao"] = index
-        elif "responsavel" not in indexes and _has_normalized_word(cell, "responsavel"):
-            indexes["responsavel"] = index
-        elif "periodo" not in indexes and any(
+            field = "acao"
+        elif any(
+            _has_normalized_word(cell, word) for word in ("responsavel", "responsaveis")
+        ):
+            field = "responsavel"
+        elif any(
             _has_normalized_word(cell, word) for word in ("periodo", "cronograma")
         ):
-            indexes["periodo"] = index
-        elif "produto" not in indexes and any(
+            field = "periodo"
+        elif any(
             _has_normalized_word(cell, word) for word in ("produto", "entrega", "resultado")
         ):
-            indexes["produto"] = index
-    return indexes
+            field = "produto"
+        else:
+            continue
+        if field in indexes:
+            ambiguous.add(field)
+        else:
+            indexes[field] = index
+    return {field: index for field, index in indexes.items() if field not in ambiguous}
 
 
-def _execution_entries_from_tables(snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _is_execution_subheader(header: Any, cells: List[str]) -> bool:
+    if len(cells) >= 2 and all(re.fullmatch(r"[12]s", cell, re.I) for cell in cells):
+        return bool(re.search(r"\b20\d{2}\b", _normalized_row_text(header)))
+    return len(cells) == 4 and all(
+        _normalize_text(cell).startswith(label)
+        for cell, label in zip(cells, ("unidade", "quantidade", "inicio", "termino"))
+    )
+
+
+def _execution_entries_from_tables(snapshot: Dict[str, Any], *, legacy_summary: bool = False) -> List[Dict[str, Any]]:
     """Preserve execution relationships only where table coordinates are observable."""
 
     entries: List[Dict[str, Any]] = []
@@ -907,9 +797,11 @@ def _execution_entries_from_tables(snapshot: Dict[str, Any]) -> List[Dict[str, A
         header_index = _execution_header_index(rows)
         if header_index is None:
             continue
-        indexes = _execution_column_indexes(rows[header_index])
+        header = rows[header_index]
+        indexes = _execution_column_indexes(header)
         if "meta" not in indexes or "acao" not in indexes:
             continue
+        data_rows = []
         for row_index in range(header_index + 1, len(rows)):
             raw_row = rows[row_index] if isinstance(rows[row_index], (list, tuple)) else [rows[row_index]]
             cells = [_clean_spaces(str(cell or "")) for cell in raw_row]
@@ -919,9 +811,28 @@ def _execution_entries_from_tables(snapshot: Dict[str, Any]) -> List[Dict[str, A
                 break
             if _is_execution_table_header(" | ".join(_normalize_text(cell) for cell in cells if cell)):
                 continue
+            if row_index == header_index + 1 and _is_execution_subheader(header, cells):
+                continue
+            data_rows.append((row_index, cells))
 
+        column_offset = 0
+        if not legacy_summary and any(len(cells) != len(header) for _, cells in data_rows):
+            # Some captured schedules represent the meta as an ordinal and a description.
+            # Require that layout throughout the table. Shorter continuation rows may
+            # omit merged cells, whose original positions are unavailable in the snapshot.
+            if len(data_rows) < 2 or not all(
+                indexes.get(name) == index for index, name in enumerate(("meta", "acao", "responsavel", "periodo"))
+            ) or not all(
+                len(cells) == len(header) + 1 and cells[0] in {str(ordinal), f"{ordinal}.", f"{ordinal})"}
+                for ordinal, (_, cells) in enumerate(data_rows, 1)
+            ):
+                continue
+            column_offset = 1
+
+        for row_index, cells in data_rows:
             fields: Dict[str, Any] = {}
-            for field_name, column_index in indexes.items():
+            for field_name, header_column in indexes.items():
+                column_index = header_column + column_offset
                 value = cells[column_index] if column_index < len(cells) else ""
                 fields[field_name] = (
                     {
@@ -930,6 +841,7 @@ def _execution_entries_from_tables(snapshot: Dict[str, Any]) -> List[Dict[str, A
                         "row_index": row_index,
                         "column_index": column_index,
                         "relation": "same_table_row",
+                        "rule_id": "pt.execucao.table_row.ordinal_meta" if column_offset else "pt.execucao.table_row",
                     }
                     if value
                     else None
@@ -1021,7 +933,7 @@ def _execution_from_shifted_table_headers(snapshot: Dict[str, Any]) -> Tuple[str
 
 
 def _execution_from_tables(snapshot: Dict[str, Any]) -> Tuple[str, str]:
-    entries = _execution_entries_from_tables(snapshot)
+    entries = _execution_entries_from_tables(snapshot, legacy_summary=True)
     if entries:
         return _legacy_execution_from_entries(entries)
     metas, acoes = _execution_from_primary_table_headers(snapshot)
@@ -1621,7 +1533,7 @@ def _execution_entries_v2(
                 source_kind=SourceKind.DOCUMENT,
                 source_document=identity,
                 relation=field["relation"],
-                rule_id="pt.execucao.table_row",
+                rule_id=field["rule_id"],
                 location=EvidenceLocation(
                     source_path=str(source_path) if source_path else None,
                     table_index=field["table_index"],
@@ -1654,8 +1566,18 @@ def build_pt_v2_record(
     legacy_fields = contract.get("fields", {}) if isinstance(contract, dict) else {}
     location = EvidenceLocation(source_path=str(source_path)) if source_path else None
     field_results: List[FieldResult] = []
+    snapshot = payload.get("snapshot", {}) or {}
+    observations = signature_observations(str(snapshot.get("text", "") or ""))
+    temporal_period = record.get("_temporal_period", {})
     for field_name, field in legacy_fields.items():
         if not isinstance(field, dict):
+            continue
+        if field_name == "data_assinatura":
+            field_results.extend(
+                signature_field_result(name, record.get(name, ""), observations, identity,
+                                       str(source_path) if source_path else None, "pt")
+                for name in ("data_assinatura", "datas_assinatura")
+            )
             continue
         value = field.get("value")
         present = value is not None and (not isinstance(value, str) or bool(value.strip()))
@@ -1676,9 +1598,20 @@ def build_pt_v2_record(
             continue
         unresolved_period = (
             field_name in {"vigencia_inicio", "vigencia_fim"}
-            and record.get("period_source") == PERIOD_SOURCE_RELATIVE
-            and bool(record.get("missing_base_date"))
+            and not present
+            and (
+                bool(record.get("missing_base_date"))
+                or record.get("period_warning") in {"periodo_explicito_parcial", "vigencia_fim_anterior_ao_inicio"}
+            )
         )
+        field_location = location
+        endpoint_row = {"vigencia_inicio": "start_row", "vigencia_fim": "end_row"}.get(field_name)
+        endpoint_raw = record.get({"start_row": "prazo_inicio_raw", "end_row": "prazo_fim_raw"}.get(endpoint_row, ""), "")
+        if endpoint_row and temporal_period.get(endpoint_row):
+            field_location = EvidenceLocation(
+                source_path=str(source_path) if source_path else None,
+                table_index=temporal_period["table_index"], row_index=temporal_period[endpoint_row], column_index=2,
+            )
         evidences: Tuple[FieldEvidence, ...] = ()
         if present or unresolved_period:
             source_kind = _pt_source_kind(str(field.get("source_type", "") or ""))
@@ -1691,11 +1624,12 @@ def build_pt_v2_record(
                         source_kind=source_kind,
                         source_document=identity if source_kind is not SourceKind.PREVIEW else None,
                         rule_id=_clean_spaces(str(field.get("rule_id", "") or "")) or None,
-                        location=location if source_kind is not SourceKind.PREVIEW else None,
+                        location=field_location if source_kind is not SourceKind.PREVIEW else None,
                         raw_evidence=_clean_spaces(
                             str(
                                 field.get("evidence", "")
                                 or field.get("raw_value", "")
+                                or endpoint_raw
                                 or (record.get("vigencia_raw", "") if unresolved_period else "")
                             )
                         ) or None,
@@ -1741,6 +1675,11 @@ def build_pt_v2_record(
                             raw_evidence=preview_value,
                         )
                     )
+                if source_kind is SourceKind.DERIVED and field_name in {"vigencia_inicio", "vigencia_fim"}:
+                    evidence_items.extend(signature_field_result(
+                        field_name, str(value or ""), observations, identity,
+                        str(source_path) if source_path else None, "pt",
+                    ).evidences)
                 evidences = tuple(evidence_items)
         field_results.append(
             FieldResult(
@@ -1753,6 +1692,8 @@ def build_pt_v2_record(
                     )
                     else FieldState(record["atribuicoes_state"])
                     if field_name == ATTRIBUICOES_COLUMN
+                    else FieldState.CONFLICT
+                    if unresolved_period and record.get("period_warning") == "vigencia_fim_anterior_ao_inicio"
                     else FieldState.UNRESOLVED
                     if unresolved_period
                     else FieldState.NOT_EVALUATED
@@ -1768,6 +1709,18 @@ def build_pt_v2_record(
                 evidences=evidences,
             )
         )
+
+    if temporal_period.get("role") == "execucao":
+        for endpoint in ("inicio", "fim"):
+            field_name = f"prazo_{endpoint}"
+            value, raw = record.get(field_name), record.get(f"{field_name}_raw")
+            field_results.append(FieldResult(
+                field_name, FieldState.PRESENT if value else FieldState.UNRESOLVED, value or None,
+                (FieldEvidence(
+                    field_name=field_name, source_kind=SourceKind.DOCUMENT, source_document=identity,
+                    rule_id="pt.prazo.periodo_de_execucao", raw_evidence=raw, location=location,
+                ),) if raw else (),
+            ))
 
     adapted = adapt_legacy_record(
         {
@@ -1799,12 +1752,17 @@ def build_pt_v2_record(
     return adapted
 
 
-def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], json_path: Path) -> Dict[str, str]:
+def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], json_path: Path) -> Dict[str, Any]:
     snapshot = payload.get("snapshot", {}) or {}
     collection = payload.get("collection", {}) or {}
     analysis = payload.get("analysis", {}) or {}
-    signature_dates = _signature_dates(str(snapshot.get("text", "") or ""))
-    adjudicated_signature = _signature_date_value(signature_dates)
+    text = str(snapshot.get("text", "") or "")
+    signature_dates = observed_signature_dates(signature_observations(text))
+    last_explicit = bool(re.search(
+        r"\b(?:vigencia|vigorara|termino)\b[^.]{0,160}\b(?:da|apos a) ultima assinatura\b",
+        _normalize_text(text),
+    ))
+    adjudicated_signature = adjudicate_signature(signature_dates, last_explicit=last_explicit)
     period = _extract_period_from_snapshot(
         snapshot,
         payload.get("prazos", {}) or {},
@@ -1814,7 +1772,10 @@ def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], js
         part for part in (period["prazo_inicio_raw"], period["prazo_fim_raw"]) if _clean_spaces(part)
     )
     preview_vigencia_raw = _clean_spaces(str(preview.get("vigencia", "") or ""))
-    if document_vigencia_raw:
+    is_execution_period = period.get("role") == "execucao"
+    if is_execution_period:
+        vigencia_raw, vigencia_raw_source = "", SOURCE_MISSING
+    elif document_vigencia_raw:
         vigencia_raw = document_vigencia_raw
         vigencia_raw_source = SOURCE_DOCUMENT_TEXT
     else:
@@ -1856,8 +1817,9 @@ def build_normalized_record(payload: Dict[str, Any], preview: Dict[str, str], js
         "vigencia_raw": vigencia_raw,
         "vigencia_raw_source": vigencia_raw_source,
         "vigencia_preview_raw": preview_vigencia_raw,
-        "vigencia_inicio": period["prazo_inicio"],
-        "vigencia_fim": period["prazo_fim"],
+        "vigencia_inicio": "" if is_execution_period else period["prazo_inicio"],
+        "vigencia_fim": "" if is_execution_period else period["prazo_fim"],
+        "_temporal_period": period,
         "objeto": objeto,
         ATTRIBUICOES_COLUMN: atribuicoes,
         "atribuicoes_state": atribuicoes_state.value,

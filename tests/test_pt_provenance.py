@@ -158,9 +158,10 @@ class PTProvenanceTests(unittest.TestCase):
         self.assertEqual(legacy["vigencia_fim"], fim.value)
         self.assertEqual(
             [item.source_kind for item in fim.evidences],
-            [SourceKind.DERIVED, SourceKind.DOCUMENT],
+            [SourceKind.DERIVED, SourceKind.DOCUMENT, SourceKind.DOCUMENT],
         )
         self.assertEqual("pt.vigencia.derived_from_signature", fim.evidences[0].rule_id)
+        self.assertEqual("14/12/2021", fim.evidences[2].raw_evidence)
         self.assertTrue(all(validate_field_provenance(field).is_valid for field in fields.values()))
 
         payload["collection"] = {"document_id": payload["processo"]}

@@ -169,7 +169,7 @@ class NormalizationContractTests(unittest.TestCase):
             "snapshot": {
                 "text": """
                     PLANO DE TRABALHO
-                    2.2. Periodo de Execucao 5 de novembro de 2025 a 5 de novembro de 2030.
+                    2.2. Vigencia de 5 de novembro de 2025 a 5 de novembro de 2030.
                     5. METODOLOGIA E INTERVENCAO
                     Meta 1 - Deteccao de embarcacoes.
                     Acao 1 - Reunioes tecnicas.

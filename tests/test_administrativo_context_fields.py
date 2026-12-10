@@ -88,7 +88,7 @@ class AdministrativoContextFieldsTests(unittest.TestCase):
 
     def test_historical_deadline_is_not_promoted(self):
         legacy, _, fields = self.resolve("Foi concedido prazo de 10 dias no procedimento anterior.")
-        self.assertTrue(legacy["prazo"])
+        self.assertEqual("", legacy["prazo"])
         self.assertIs(FieldState.UNRESOLVED, fields["prazo"].state)
         self.assertIsNone(fields["prazo"].value)
 

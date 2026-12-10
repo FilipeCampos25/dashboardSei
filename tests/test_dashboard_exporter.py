@@ -6,6 +6,7 @@ import shutil
 import sys
 import unittest
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
@@ -25,6 +26,226 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
 
 
 class DashboardExporterTests(unittest.TestCase):
+    def _workspace(self) -> Path:
+        path = Path.cwd() / "tests" / f"_tmp_dashboard_provenance_{uuid4().hex}"
+        path.mkdir()
+        self.addCleanup(shutil.rmtree, path)
+        return path
+
+    def _csv(self, root: Path, name: str, *rows: dict) -> None:
+        _write_csv(root / name, list(dict.fromkeys(key for row in rows for key in row)), list(rows))
+
+    def _dashboard(self, root: Path) -> dict:
+        result = export_dashboard_ready_csv(root)
+        with result["v2_path"].open(encoding="utf-8-sig", newline="") as stream:
+            return {row["processo"]: row for row in csv.DictReader(stream)}
+
+    def test_material_sources_are_bound_to_winners_and_equal_values_keep_distinct_documents(self) -> None:
+        from app.services import act_normalizer, pt_normalizer
+        from app.services.artifact_references import prepare_artifact_tree
+
+        root = self._workspace()
+        process = "60090.000001/2026-00"
+        no_act = "60090.000002/2026-00"
+        missing_evidence = "60090.000003/2026-00"
+        path = root / "candidates" / "act.json"
+        path.parent.mkdir()
+        preview = {"processo": process, "parceiro": "Instituto Sintético", "objeto": "Objeto exclusivo da prévia", "vigencia": "60 meses"}
+        self._csv(root, "parcerias_vigentes_latest.csv", preview, {**preview, "processo": no_act},
+                  {"processo": missing_evidence})
+        act = {
+            "processo": process, "document_id": "111",
+            "snapshot": {
+                "title": "SEI - 111 - Acordo de Cooperacao Tecnica 1/2026", "extraction_mode": "html_dom",
+                "text": "ACORDO DE COOPERACAO TECNICA No 1/2026 QUE ENTRE SI CELEBRAM A UNIAO, "
+                        "REPRESENTADA PELO MINISTERIO DA DEFESA, POR INTERMEDIO DO CENSIPAM, "
+                        "E O INSTITUTO SINTETICO.\nCLAUSULA PRIMEIRA - DO OBJETO\nO objeto e a pesquisa conjunta.\n"
+                        "Documento assinado eletronicamente por Pessoa A, em 15/03/2024.\n"
+                        "Documento assinado eletronicamente por Pessoa B, em 16/03/2024.",
+            },
+        }
+        _write_json(path, act)
+        act_row = act_normalizer.build_normalized_record(act, path)
+        gold = {"publication_status": "published_gold", "validation_status": "valid_for_requested_type"}
+        self._csv(root, "act_classificacao_latest.csv", {
+            **gold, "processo": process, "numero_acordo": act_row["numero_acordo"],
+            "datas_assinatura": act_row["datas_assinatura"], "candidate_json_path": str(path), "json_path": str(path),
+        }, {**gold, "processo": missing_evidence, "numero_acordo": "1/2026", "json_path": str(path)})
+        pt_path = root / "pt.json"
+        pt = {
+            "processo": process, "candidate_id": "222", "document_id": "333",
+            "snapshot": {"text": "PLANO DE TRABALHO", "tables": [
+                {"rows": [["PARTÍCIPE 2"], ["Unidade:", "Instituto Sintético"]]},
+            ]},
+        }
+        _write_json(pt_path, pt)
+        pt_row = pt_normalizer.build_normalized_record(pt, preview, pt_path)
+        self._csv(root, "pt_auditoria_latest.csv", {
+            "processo": process, "json_path": str(pt_path), "publication_status": "retained_silver",
+            "parceiro": pt_row["parceiro"], "field_source_parceiro": pt_row["field_source_parceiro"],
+        })
+        rows = self._dashboard(root)
+        first = rows[process]
+        self.assertEqual(first["act_gold"], "True")
+        self.assertEqual(first["pt_gold"], "False")
+        self.assertEqual(first["best_vigencia_source"], "preview_fallback")
+        self.assertEqual(rows[no_act]["best_vigencia_source"], "preview_fallback")
+        self.assertEqual(first["best_objeto"], preview["objeto"])
+        self.assertEqual(first["best_objeto_source"], "preview_fallback")
+        self.assertEqual(first["best_numero_acordo"], "1/2026")
+        numero = json.loads(first["v2_numero_resolution"])["selected"]
+        self.assertEqual(numero["source"], "act_gold")
+        self.assertEqual(numero["source_record"]["source_document"]["document_id"], "111")
+        principal = json.loads(first["v2_primary_document_identity"])
+        self.assertEqual(principal["source_record"]["source_document"]["document_id"], "111")
+        partner = json.loads(first["v2_parceiro_resolution"])
+        self.assertEqual(partner["state"], "PRESENT")
+        self.assertEqual(partner["selected"]["source"], "pt_silver_structured")
+        self.assertEqual(partner["alternatives"][0]["source"], "preview_fallback")
+        self.assertEqual(partner["selected"]["value"], partner["alternatives"][0]["value"])
+        table, = [e for e in partner["selected"]["fields"]["parceiro"]["evidences"] if e["origin"] == "table"]
+        self.assertEqual(table["source_document"]["candidate_id"], "222")
+        self.assertEqual(table["location"]["source_path"], "pt.json")
+        signature = json.loads(first["v2_data_assinatura_resolution"])["selected"]
+        self.assertEqual(first["best_data_assinatura"], "2024-03-16")
+        self.assertEqual(signature["transformations"]["data"], "dashboard.signature.max_from_list")
+        self.assertEqual(signature["input_components"]["data"], ["datas_assinatura"])
+        self.assertEqual({e["origin"] for e in signature["fields"]["datas_assinatura"]["evidences"]}, {"text"})
+        self.assertEqual(len(signature["fields"]["datas_assinatura"]["evidences"]), 2)
+        unknown = json.loads(rows[missing_evidence]["v2_numero_resolution"])["selected"]
+        self.assertEqual(unknown["value"], "1/2026")
+        self.assertEqual(unknown["provenance_status"], "unverifiable")
+        self.assertIsNone(unknown["source_record"]["source_document"])
+        self.assertIsNone(unknown["source_record"]["source_artifact"])
+
+        prepare_artifact_tree(root)
+        relocated = root / "relocated"
+        relocated.mkdir()
+        for item in root.iterdir():
+            if item == relocated:
+                continue
+            if item.is_dir():
+                shutil.copytree(item, relocated / item.name)
+            else:
+                shutil.copy2(item, relocated / item.name)
+        self.assertEqual(prepare_artifact_tree(relocated)["updated_files"], 0)
+        moved = self._dashboard(relocated)[process]
+        self.assertEqual(json.loads(moved["v2_parceiro_resolution"]), partner)
+
+    def test_act_period_keeps_its_calculation_inputs_and_ignores_coincident_v2_complement(self) -> None:
+        from app.services import act_normalizer
+        from app.services.gold_contracts import EvidenceLocation, FieldEvidence, SourceKind
+        from app.services.normalization_contract import DocumentIdentity
+
+        root = self._workspace()
+        (root / "v2").mkdir()
+        process = "60090.000001/2026-00"
+        path = root / "act.json"
+        payload = {"processo": process, "document_id": "111", "snapshot": {
+            "title": "SEI - 111 - Acordo de Cooperacao Tecnica 1/2026", "extraction_mode": "html_dom",
+            "text": "ACORDO DE COOPERACAO TECNICA No 1/2026 QUE ENTRE SI CELEBRAM A UNIAO, "
+                    "REPRESENTADA PELO MINISTERIO DA DEFESA, POR INTERMEDIO DO CENSIPAM, E O INSTITUTO SINTETICO.\n"
+                    "CLAUSULA PRIMEIRA - DO OBJETO\nO objeto e a pesquisa conjunta.\n"
+                    "CLAUSULA NONA - DO PRAZO E VIGENCIA\nO prazo de vigencia e de 5 anos a partir da data da ultima assinatura.\n"
+                    "Documento assinado eletronicamente por Pessoa A, em 15/03/2024.\n"
+                    "Documento assinado eletronicamente por Pessoa B, em 16/03/2024.",
+        }}
+        _write_json(path, payload)
+        _write_json(root / "extrato.json", {"processo": process, "document_id": "444"})
+        act = act_normalizer.build_normalized_record(payload, path)
+        record = act_normalizer.build_act_v2_record(act, payload, source_path=path.name,
+                                                    identity=DocumentIdentity(process, "111"))
+        for field in record["fields"]:
+            if field["field_name"] in {"vigencia_inicio", "vigencia_fim"}:
+                field["evidences"] = [FieldEvidence(
+                    field["field_name"], DocumentIdentity(process, "444"), SourceKind.RELATED_DOCUMENT,
+                    rule_id="act.vigencia.related_publication", location=EvidenceLocation(source_path="extrato.json"),
+                ).to_dict()]
+        _write_json(root / "v2" / "act_normalizado.v2.json", {"records": [record]})
+        self._csv(root, "parcerias_vigentes_latest.csv", {"processo": process, "vigencia": "60 meses"})
+        columns = ("processo", "data_inicio_vigencia", "data_fim_vigencia", "vigencia_rule_anchor")
+        self._csv(root, "act_classificacao_latest.csv", {
+            **{name: act[name] for name in columns}, "publication_status": "published_gold", "json_path": path.name,
+        })
+        row = self._dashboard(root)[process]
+        self.assertEqual(row["best_vigencia_inicio"], "2024-03-16")
+        self.assertEqual(row["best_vigencia_fim"], "2029-03-15")
+        period = json.loads(row["v2_vigencia_resolution"])
+        self.assertEqual(period["source"], "act_gold")
+        observations = period["selected"]["fields"]["data_fim_vigencia"]["evidences"]
+        self.assertEqual({evidence["source_kind"] for evidence in observations}, {"derived", "document"})
+        self.assertEqual({evidence["source_document"]["document_id"] for evidence in observations}, {"111"})
+        self.assertEqual({evidence["raw_evidence"] for evidence in observations if evidence["origin"] == "text"},
+                         {"15/03/2024", "16/03/2024"})
+        related, = period["selected"]["related_v2_fields"]["vigencia_fim"]["evidences"]
+        self.assertEqual(related["source_document"]["document_id"], "444")
+
+    def test_preview_scalar_carried_by_tied_pt_rows_is_deterministic(self) -> None:
+        root = self._workspace()
+        process = "60090.000001/2026-00"
+        preview = {"processo": process, "parceiro": "Instituto Sintético"}
+        self._csv(root, "parcerias_vigentes_latest.csv", preview)
+        candidates = []
+        for document in ("111", "222"):
+            path = root / f"pt-{document}.json"
+            _write_json(path, {"processo": process, "document_id": document})
+            candidates.append({**preview, "json_path": path.name, "publication_status": "retained_silver",
+                               "field_source_parceiro": "preview"})
+        csv_name = "pt_auditoria_latest.csv"
+        self._csv(root, csv_name, *candidates)
+        before = json.loads(self._dashboard(root)[process]["v2_parceiro_resolution"])
+        self._csv(root, csv_name, *reversed(candidates))
+        after = json.loads(self._dashboard(root)[process]["v2_parceiro_resolution"])
+        self.assertEqual(before, after)
+        self.assertEqual(after["selected"]["function"], "pt.work_plan")
+        self.assertEqual(after["selected"]["source_record"]["source_path"], "parcerias_vigentes_latest.csv")
+        self.assertEqual(after["selected"]["selection_input"]["source_path"], csv_name)
+        evidence, = after["selected"]["fields"]["parceiro"]["evidences"]
+        self.assertIsNone(evidence["source_document"])
+
+    def test_ted_value_origin_records_the_payload_branch_without_inventing_a_document_source(self) -> None:
+        root = self._workspace()
+        process = "60090.000001/2026-00"
+        path = root / "ted.json"
+        _write_json(path, {"processo": process, "snapshot": {"api_payload": {"objeto": "Origem externa", "uf": "DF"}}})
+        base = {"processo": process, "json_path": path.name, "publication_status": "published_gold",
+                "validation_status": "valid_for_requested_type"}
+        self._csv(root, "ted_normalizado_latest.csv", base)
+        row = self._dashboard(root)[process]
+        projection = json.loads(row["v2_projected_fields"])
+        evidence, = projection["ted_objeto"]["fields"]["objeto"]["evidences"]
+        self.assertEqual(row["ted_objeto"], "Origem externa")
+        self.assertEqual(projection["ted_objeto"]["source"], "ted_api_payload")
+        self.assertIsNone(evidence["source_document"])
+        self.assertEqual(evidence["location"]["section"], "snapshot.api_payload")
+
+        self._csv(root, "ted_normalizado_latest.csv", {**base, "objeto": "Origem normalizada"})
+        row = self._dashboard(root)[process]
+        projection = json.loads(row["v2_projected_fields"])
+        self.assertEqual(row["ted_objeto"], "Origem normalizada")
+        self.assertEqual(row["ted_uf"], "")
+        self.assertEqual(projection["ted_objeto"]["source"], "ted_gold")
+        self.assertEqual(projection["ted_objeto"]["provenance_status"], "incomplete")
+        self.assertEqual(projection["ted_uf"]["provenance_status"], "absent")
+
+    def test_silver_act_period_label_preserves_value_and_tracks_the_actual_candidate(self) -> None:
+        from app.services.dashboard_exporter import _best_vigencia
+
+        act = {
+            "publication_status": "retained_silver",
+            "data_inicio_vigencia": "2021-12-21",
+            "vigencia_inicio": "2021-12-20",
+            "data_fim_vigencia": "2026-12-19",
+        }
+        pt = {"vigencia_inicio": "2022-01-01", "vigencia_fim": "2027-01-01"}
+        result = _best_vigencia({"vigencia": "60 meses"}, pt, act, act_gold=False, pt_gold=True)
+        self.assertEqual((result["inicio"], result["fim"], result["raw"]), ("", "", "2021-12-20..2026-12-19"))
+        self.assertEqual(result["source"], "act_silver")
+        self.assertEqual(len(result["conflicts"]), 2)
+        self.assertEqual(result["resolution"].winner.evidence["inputs"], {
+            "vigencia_inicio": "2021-12-20", "data_fim_vigencia": "2026-12-19",
+        })
+
     def test_pt_field_source_uses_material_preview_provenance(self) -> None:
         from app.services.dashboard_exporter import _best_object, _best_partner, _best_vigencia
 
