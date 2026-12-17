@@ -6,11 +6,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.services import act_normalizer, pt_normalizer
+from app.services.act_field_consolidation import RELATION_PREFIX, VIGENCIA_RELATED_PUBLICATION_RULE
 from app.services.artifact_references import artifact_reference
-from app.services.dashboard_field_resolver import FieldCandidate, FieldResolution
+from app.services.dashboard_field_resolver import PRIMARY, FieldCandidate, FieldResolution
 from app.services.gold_contracts import EvidenceLocation, FieldEvidence, SourceKind
 from app.services.normalization_contract import DocumentIdentity
 from app.services.portable_paths import PortablePathError
+from app.services.temporal_date import complete_document_date
 
 
 PREVIEW_CSV = "parcerias_vigentes_latest.csv"
@@ -150,6 +152,65 @@ class DashboardProvenance:
             observations.append(observation)
         return observations
 
+    def act_publication_period(self, row: dict) -> FieldCandidate | None:
+        """Read the complete interval already adjudicated by ACT field consolidation."""
+        path = self._reference(row.get("candidate_json_path") or row.get("json_path"))
+        if path is None:
+            return None
+        process = self.normalize_process(row.get("processo", ""))
+        payload, _ = self._snapshot("act", path, process, False)
+        identity = _identity(_snapshot_identity(payload).to_dict())
+        records = [record for record in self._records("act", process, path)
+                   if _identity(record.get("identity")) == identity]
+        if len(records) != 1:
+            return None
+        record = records[0]
+        semantic, resolution = record.get("semantic_state", {}), record.get("act_vigencia_resolution", {})
+        if (semantic.get("canonical"), semantic.get("resolved_function")) != ("SELECTED", "act.instrument") or (
+            resolution.get("rule_id"), resolution.get("anchor"), resolution.get("reason"), resolution.get("state")
+        ) != (VIGENCIA_RELATED_PUBLICATION_RULE, "publicacao", "resolved_from_related_publication", "PRESENT"):
+            return None
+
+        fields = {field["field_name"]: field for field in record.get("fields", [])}
+        columns = ("vigencia_inicio", "vigencia_fim")
+        values = {}
+        operands = []
+        for column in columns:
+            field = fields.get(column, {})
+            value = _text(field.get("value"))
+            if field.get("state") != "PRESENT" or not value or complete_document_date(value) != value:
+                return None
+            observations = self._observations(field, process)
+            clauses = {e["raw_evidence"] for e in observations
+                       if e["source_kind"] == "derived" and e["rule_id"] == VIGENCIA_RELATED_PUBLICATION_RULE
+                       and e["source_document"] == identity and e["raw_evidence"]
+                       and (e.get("location") or {}).get("source_path") == path}
+            publications = [e for e in observations if e["source_kind"] == "related_document"]
+            if len(clauses) != 1 or not publications:
+                return None
+            publication_operands = set()
+            for evidence in publications:
+                source_path = (evidence.get("location") or {}).get("source_path")
+                if not source_path or source_path == path or evidence["relation"] != f"{RELATION_PREFIX}:act.extract":
+                    return None
+                source, _ = self._snapshot("act", source_path, process, False)
+                source_identity = _identity(_snapshot_identity(source).to_dict())
+                if not source_identity or source_identity != evidence["source_document"] or source_identity == identity:
+                    return None
+                publication_operands.add((source_path, complete_document_date(_text(evidence.get("raw_evidence")))))
+            operands.append((clauses, publication_operands))
+            values[column] = value
+
+        start, end = (values[column] for column in columns)
+        if end < start or operands[0] != operands[1] or {date for _, date in operands[0][1]} != {start}:
+            return None
+        return field_candidate(
+            "vigencia", (start, end, f"{start}..{end}"), "act_gold", "act.instrument", PRIMARY,
+            {**row, **values}, components={"inicio": columns[:1], "fim": columns[1:], "raw": columns},
+            transformations={"inicio": VIGENCIA_RELATED_PUBLICATION_RULE, "fim": VIGENCIA_RELATED_PUBLICATION_RULE,
+                             "raw": "dashboard.period_label"},
+        )
+
     def candidate(self, candidate: FieldCandidate) -> dict:
         row = candidate.evidence["row"]
         inputs = candidate.evidence["inputs"]
@@ -197,7 +258,10 @@ class DashboardProvenance:
             result["diagnostics"].append("source_artifact_not_resolved")
             return result
         records = self._records(family, process, path)
-        legacy_act_period = family == "act" and candidate.field_name in {
+        act_publication_period = transformations.get("inicio") == VIGENCIA_RELATED_PUBLICATION_RULE
+        if act_publication_period:
+            result["source_record"].update(source_path=self._reference(f"v2/{_ARTIFACTS[family][1]}"), layer="document_sidecar")
+        legacy_act_period = family == "act" and not act_publication_period and candidate.field_name in {
             "vigencia", "act_data_inicio_vigencia", "act_data_fim_vigencia",
         }
         payload, detailed = self._snapshot(family, path, process, legacy_act_period or not records)

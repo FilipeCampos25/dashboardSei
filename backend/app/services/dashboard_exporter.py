@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -23,6 +24,7 @@ from app.services.dashboard_field_resolver import (
     resolve_field,
 )
 from app.services.dashboard_provenance import DashboardProvenance, field_candidate
+from app.services.temporal_date import adjudicate_signature
 
 
 def _log(logger: Any, level: str, msg: str, *args: Any) -> None:
@@ -496,7 +498,8 @@ def _best_object(
     ], (("act.instrument", PRIMARY), ("pt.work_plan", COMPLEMENT), ("preview", PREVIEW)))
 
 
-def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dict[str, str], *, act_gold: bool, pt_gold: bool) -> Dict[str, Any]:
+def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dict[str, str], *, act_gold: bool, pt_gold: bool,
+                   provenance: DashboardProvenance | None = None) -> Dict[str, Any]:
     act_start = _clean_spaces(act_row.get("data_inicio_vigencia", "")) if act_gold else ""
     act_end = _clean_spaces(act_row.get("data_fim_vigencia", "")) if act_gold else ""
     pt_start = _clean_spaces(pt_row.get("vigencia_inicio", ""))
@@ -508,11 +511,14 @@ def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dic
     act_components = {"raw": _period_label_columns(act_row)}
     if act_gold:
         act_components.update(inicio=("data_inicio_vigencia",), fim=("data_fim_vigencia",))
+    act_period = field_candidate(
+        "vigencia", (act_start, act_end, _period_label(act_row)), act_source, "act.instrument", PRIMARY,
+        act_row, components=act_components, transformations={"raw": "dashboard.period_label"},
+    )
+    if act_gold and not any(act_period.value) and provenance is not None:
+        act_period = provenance.act_publication_period(act_row) or act_period
     candidates = [
-        field_candidate(
-            "vigencia", (act_start, act_end, _period_label(act_row)), act_source, "act.instrument", PRIMARY,
-            act_row, components=act_components, transformations={"raw": "dashboard.period_label"},
-        ),
+        act_period,
         field_candidate(
             "vigencia", (pt_start, pt_end, _period_label(pt_row)), _pt_field_source(pt_row, "vigencia", pt_gold),
             "pt.work_plan", COMPLEMENT, pt_row,
@@ -542,23 +548,25 @@ def _best_vigencia(preview: Dict[str, str], pt_row: Dict[str, str], act_row: Dic
     }
 
 
-def _last_signature_date(datas_assinatura: str) -> str:
-    dates = [_clean_spaces(value) for value in datas_assinatura.split("|") if _clean_spaces(value)]
-    return max(dates) if dates else ""
-
-
 def _signature_candidate(data: str, datas: str, source: str, function: str, relation: str,
                          row: Dict[str, str]) -> FieldCandidate:
     transformations = {}
-    if not data and datas:
-        transformations["data"] = "dashboard.signature.max_from_list"
+    components = {}
+    signature = data
+    if data:
+        components["data"] = ("data_assinatura",)
+    elif datas:
+        dates = list(dict.fromkeys(value.strip() for value in datas.split("|") if value.strip()))
+        signature = adjudicate_signature(dates)
+        if signature:
+            components["data"] = ("datas_assinatura",)
+            transformations["data"] = "dashboard.signature.single_from_list"
     if not datas and data:
         transformations["datas"] = "dashboard.signature.list_from_single"
+    components["datas"] = ("datas_assinatura" if datas else "data_assinatura",)
     return field_candidate(
-        "data_assinatura", (data or _last_signature_date(datas), datas or data), source, function, relation, row,
-        components={"data": ("data_assinatura" if data else "datas_assinatura",),
-                    "datas": ("datas_assinatura" if datas else "data_assinatura",)},
-        transformations=transformations,
+        "data_assinatura", (signature, datas or data), source, function, relation, row,
+        components=components, transformations=transformations,
     )
 
 
@@ -593,6 +601,10 @@ def _best_data_assinatura(
     if resolution.winner is None:
         return {"data": "", "datas": "", "source": "missing", "confidence": "missing", "conflicts": (), "resolution": resolution}
     data, datas = resolution.value
+    # An abstention on the singular does not contradict the same set of observations.
+    resolution = replace(resolution, conflicts=tuple(
+        candidate for candidate in resolution.conflicts if candidate.value[1] != datas or (data and candidate.value[0])
+    ))
     confidence = "medium" if resolution.winner.source == "memorando_gold" else _confidence(resolution.winner.source)
     return {
         "data": data,
@@ -734,7 +746,7 @@ def export_dashboard_ready_csv(output_dir: Path, logger: Any = None) -> Dict[str
             pt_gold=pt_gold,
         )
         best_parceiro = _best_partner(preview, pt_row, act_row, act_gold=act_gold, pt_gold=pt_gold)
-        best_vigencia = _best_vigencia(preview, pt_row, act_row, act_gold=act_gold, pt_gold=pt_gold)
+        best_vigencia = _best_vigencia(preview, pt_row, act_row, act_gold=act_gold, pt_gold=pt_gold, provenance=provenance)
         best_data_assinatura = _best_data_assinatura(
             pt_row,
             act_row,

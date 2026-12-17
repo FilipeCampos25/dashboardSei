@@ -83,6 +83,7 @@ class DashboardExporterTests(unittest.TestCase):
         self._csv(root, "pt_auditoria_latest.csv", {
             "processo": process, "json_path": str(pt_path), "publication_status": "retained_silver",
             "parceiro": pt_row["parceiro"], "field_source_parceiro": pt_row["field_source_parceiro"],
+            "data_assinatura": "2024-04-01",
         })
         rows = self._dashboard(root)
         first = rows[process]
@@ -106,10 +107,13 @@ class DashboardExporterTests(unittest.TestCase):
         table, = [e for e in partner["selected"]["fields"]["parceiro"]["evidences"] if e["origin"] == "table"]
         self.assertEqual(table["source_document"]["candidate_id"], "222")
         self.assertEqual(table["location"]["source_path"], "pt.json")
-        signature = json.loads(first["v2_data_assinatura_resolution"])["selected"]
-        self.assertEqual(first["best_data_assinatura"], "2024-03-16")
-        self.assertEqual(signature["transformations"]["data"], "dashboard.signature.max_from_list")
-        self.assertEqual(signature["input_components"]["data"], ["datas_assinatura"])
+        signature_audit = json.loads(first["v2_data_assinatura_resolution"])
+        signature = signature_audit["selected"]
+        self.assertEqual(first["best_data_assinatura"], "")
+        self.assertEqual(first["best_datas_assinatura"], "2024-03-15 | 2024-03-16")
+        self.assertNotIn("data", signature["transformations"])
+        self.assertEqual(signature["input_components"]["datas"], ["datas_assinatura"])
+        self.assertEqual(signature_audit["alternatives"][0]["value"], ["2024-04-01", "2024-04-01"])
         self.assertEqual({e["origin"] for e in signature["fields"]["datas_assinatura"]["evidences"]}, {"text"})
         self.assertEqual(len(signature["fields"]["datas_assinatura"]["evidences"]), 2)
         unknown = json.loads(rows[missing_evidence]["v2_numero_resolution"])["selected"]
@@ -179,6 +183,93 @@ class DashboardExporterTests(unittest.TestCase):
                          {"15/03/2024", "16/03/2024"})
         related, = period["selected"]["related_v2_fields"]["vigencia_fim"]["evidences"]
         self.assertEqual(related["source_document"]["document_id"], "444")
+
+    def test_authorized_act_publication_supplies_both_limits_before_pt_fallback(self) -> None:
+        from app.services import act_normalizer
+        from app.services.act_field_consolidation import consolidate_act_fields
+        from app.services.gold_contracts import EvidenceLocation, FieldEvidence, SourceKind
+        from app.services.normalization_contract import DocumentIdentity
+
+        root = self._workspace()
+        (root / "v2").mkdir()
+        process = "60090.000001/2026-00"
+        other_process = "60090.000002/2026-00"
+        act_id = DocumentIdentity(process, "111")
+        extract_id = DocumentIdentity(process, "222")
+        clause = "O prazo de vigência deste Acordo é de 3 anos a partir da sua publicação no Diário Oficial da União."
+        _write_json(root / "act.json", {"processo": process, "document_id": "111"})
+        _write_json(root / "extract.json", {"processo": process, "document_id": "222"})
+
+        def present(name, value, raw, identity, path):
+            evidence = FieldEvidence(name, identity, SourceKind.DOCUMENT, raw_evidence=raw,
+                                     location=EvidenceLocation(source_path=path), rule_id=f"test.{name}")
+            return {"field_name": name, "state": "PRESENT", "value": value, "evidences": [evidence.to_dict()]}
+
+        semantic = {"classification": "CONFIRMED", "function": "INSTRUMENT", "affinity": "MATCHED",
+                    "canonical": "SELECTED", "publication": "PUBLISHED", "resolved_function": "act.instrument"}
+        act = {"identity": act_id.to_dict(), "semantic_state": semantic,
+               "fields": [present("vigencia_raw", clause, clause, act_id, "act.json"),
+                          {"field_name": "data_publicacao", "state": "ABSENT", "value": None, "evidences": []}]}
+        extract = {"identity": extract_id.to_dict(), "semantic_state": {
+            **semantic, "classification": "RELATED", "function": "RELATED", "canonical": "NOT_EVALUATED",
+            "publication": "RETAINED", "resolved_function": "act.extract",
+        },
+                   "fields": [present("data_publicacao", "2024-09-04", "04/09/2024", extract_id, "extract.json")]}
+        records = consolidate_act_fields([act, extract], vigencia_resolver=act_normalizer.resolve_act_vigencia)
+        _write_json(root / "v2" / "act_normalizado.v2.json", {"records": records})
+        self._csv(root, "parcerias_vigentes_latest.csv", {"processo": process, "vigencia": "36 meses"},
+                  {"processo": other_process, "vigencia": "36 meses"})
+        self._csv(root, "act_classificacao_latest.csv", {"processo": process, "json_path": "act.json", "publication_status": "published_gold"},
+                  {"processo": other_process, "json_path": "act.json", "publication_status": "published_gold"})
+        pt = {"processo": process, "publication_status": "retained_silver",
+              "vigencia_inicio": "2024-08-01", "vigencia_fim": "2027-07-31"}
+        self._csv(root, "pt_auditoria_latest.csv", pt)
+
+        rows = self._dashboard(root)
+        row = rows[process]
+        self.assertEqual((row["best_vigencia_inicio"], row["best_vigencia_fim"]), ("2024-09-04", "2027-09-03"))
+        self.assertEqual(row["act_data_inicio_vigencia"], "")
+        self.assertEqual(row["documento_principal_tipo"], "ACT")
+        self.assertEqual(rows[other_process]["best_vigencia_source"], "preview_fallback")
+        resolution = json.loads(row["v2_vigencia_resolution"])
+        self.assertEqual((resolution["source"], resolution["confidence"]), ("act_gold", "high"))
+        selected = resolution["selected"]
+        self.assertEqual(selected["provenance_status"], "verified")
+        self.assertEqual(selected["source_record"]["source_path"], "v2/act_normalizado.v2.json")
+        for name in ("vigencia_inicio", "vigencia_fim"):
+            observations = selected["fields"][name]["evidences"]
+            self.assertEqual({e["source_document"]["document_id"] for e in observations}, {"111", "222"})
+        self.assertEqual(resolution["alternatives"][0]["source"], "pt_silver_structured")
+        self.assertEqual(resolution["alternatives"][0]["value"][:2], [pt["vigencia_inicio"], pt["vigencia_fim"]])
+
+        # Incompatible anchors and missing captures each make the entire pair ineligible.
+        end_field = next(field for field in records[0]["fields"] if field["field_name"] == "vigencia_fim")
+        end_publication = next(e for e in end_field["evidences"] if e["source_kind"] == "related_document")
+        end_publication["raw_evidence"] = "05/09/2024"
+        _write_json(root / "v2" / "act_normalizado.v2.json", {"records": records})
+        row = self._dashboard(root)[process]
+        self.assertEqual(row["best_vigencia_source"], "pt_silver_structured")
+        end_publication["raw_evidence"] = "04/09/2024"
+        _write_json(root / "v2" / "act_normalizado.v2.json", {"records": records})
+        (root / "extract.json").unlink()
+        row = self._dashboard(root)[process]
+        self.assertEqual(row["best_vigencia_source"], "pt_silver_structured")
+        self.assertEqual((row["best_vigencia_inicio"], row["best_vigencia_fim"]), (pt["vigencia_inicio"], pt["vigencia_fim"]))
+
+    def test_signature_abstention_preserves_equivalent_observations_without_a_new_conflict(self) -> None:
+        from app.services.dashboard_exporter import _best_data_assinatura
+
+        dates = "2024-03-15 | 2024-03-16"
+        act = {"data_assinatura": "2024-03-16", "datas_assinatura": dates}
+        pt = {"datas_assinatura": dates}
+        result = _best_data_assinatura(pt, act, {}, act_gold=True, pt_gold=False, memorando_gold=False)
+        self.assertEqual((result["data"], result["datas"], result["source"]), ("2024-03-16", dates, "act_gold"))
+        self.assertEqual(result["conflicts"], ())
+        self.assertEqual(result["resolution"].considered[1].value, ("", dates))
+
+        pt["data_assinatura"] = "2024-03-15"
+        result = _best_data_assinatura(pt, act, {}, act_gold=True, pt_gold=False, memorando_gold=False)
+        self.assertEqual(result["conflicts"], (("2024-03-15", dates),))
 
     def test_preview_scalar_carried_by_tied_pt_rows_is_deterministic(self) -> None:
         root = self._workspace()
